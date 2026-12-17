@@ -113,6 +113,45 @@ Each server uses one core. With four worker processes (`--set scaling`),
 `GET /` reaches 35,200 requests per second against uvicorn's 24,300, and
 the path parameter endpoint 26,800 against 20,100.
 
+### Optional FastAPI acceleration
+
+Call `accelerate(app)` after registering routes and before serving. It returns
+the same app and leaves the endpoint definitions and OpenAPI schema in place.
+
+```python
+from fastapi import FastAPI
+from weft.contrib.fastapi import accelerate
+
+app = FastAPI()
+
+@app.get("/user/{id}")
+async def get_user(id: int):
+    return {"id": id}
+
+accelerate(app)
+```
+
+For simple async functions with only path parameters or no arguments, Weft
+skips the general dependency solver. FastAPI still validates path parameters
+and serializes returned data. Direct `Response` objects pass through unchanged.
+Middleware and exception handlers still run. Each request calls the endpoint
+once after successful validation. Responses are never cached.
+
+Keep route definitions fixed after setup. Routes with dependencies, response
+models, injected arguments, request bodies, query, header or cookie parameters,
+custom route classes or wrappers keep their standard handlers. The helper
+skips included router objects and defers to FastAPI during active telemetry.
+It supports the default JSON and plain text response classes.
+
+This opt-in adapter uses FastAPI internals and only activates on stable
+FastAPI 0.141.x through 0.168.x. Other versions continue serving normally.
+Weft itself has no FastAPI dependency.
+
+Run `python -m bench.fastapi_accelerate` with the test dependencies installed
+to compare raw ASGI and FastAPI with and without acceleration on three small
+HTTP routes. Measure your own application separately, especially when most
+requests involve dependencies, database queries or network calls.
+
 ### Large FastAPI and Starlette route tables
 
 For apps with many fixed paths, call `index_routes` once after registering

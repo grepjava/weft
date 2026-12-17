@@ -1,4 +1,4 @@
-"""WebTransport and HTTP/3 for FastAPI and Starlette.
+"""Optional request acceleration, WebTransport and HTTP/3 for FastAPI and Starlette.
 
 FastAPI is a Starlette application, and Starlette's router asserts that a scope
 is `http`, `websocket` or `lifespan` before it looks at anything else. A
@@ -40,12 +40,35 @@ __all__ = [
     'AltSvcMiddleware',
     'WebTransportEndpoint',
     'WebTransportRouter',
+    'accelerate',
     'http_version',
     'index_routes',
     'is_http3',
     'session_from',
     'supports_webtransport',
 ]
+
+
+def accelerate(app):
+    """Specialize simple async FastAPI routes in place and return the app.
+
+    Call after registering routes, before serving. Keep route definitions
+    fixed afterwards. Unsupported routes and FastAPI versions stay unchanged.
+    """
+    import fastapi
+
+    if not isinstance(app, fastapi.FastAPI):
+        raise TypeError('accelerate requires a FastAPI application')
+
+    # The adapter depends on FastAPI's handler structure. Review new versions
+    # before enabling it, without restricting what Weft itself can serve.
+    version = fastapi.__version__.split('.')
+    if len(version) == 3 and all(part.isdecimal() for part in version):
+        if version[0] == '0' and 141 <= int(version[1]) <= 168:
+            from ._fastapi import specialize
+
+            specialize(app)
+    return app
 
 
 class WebTransportEndpoint:
