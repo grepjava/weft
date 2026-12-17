@@ -381,6 +381,40 @@ impl State {
         self.resp.info = info;
     }
 
+    /// Send queued headers and a large fixed-length body in one syscall
+    /// while the ASGI bytes are borrowed. Only the unsent suffix needs to
+    /// be copied into the output queue. write_body still finalizes framing.
+    pub(crate) fn try_write_payload(&mut self, conn: &Conn, data: &[u8]) -> usize {
+        let Framing::Length(remaining) = &mut self.resp.framing else {
+            return 0;
+        };
+        if self.encoder.is_some() || self.cache_cap.is_some() || *remaining < data.len() as u64 {
+            return 0;
+        }
+        let io = conn.io.borrow();
+        let Some(io) = io.as_ref().filter(|io| !io.is_tls()) else {
+            return 0;
+        };
+        let queued = self.out.len();
+        // Windows uses a 32-bit length for each WSABUF.
+        if cfg!(windows) && queued.max(data.len()) > u32::MAX as usize {
+            return 0;
+        }
+        let slices = [io::IoSlice::new(&self.out), io::IoSlice::new(data)];
+        let Ok(n) = io.tcp.try_write_vectored(&slices) else {
+            // The ordinary flush path handles backpressure and errors.
+            return 0;
+        };
+        if n < queued {
+            self.out.advance(n);
+            return 0;
+        }
+        self.out.clear();
+        let sent = n - queued;
+        *remaining -= sent as u64;
+        sent
+    }
+
     /// Frames and queues one body message. The head goes out with the first.
     pub fn write_body(
         &mut self,
@@ -795,6 +829,7 @@ pub fn flush(io: &Io, out: &mut BytesMut) -> io::Result<bool> {
     while !out.is_empty() {
         match io.try_write(out) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) if n == out.len() => out.clear(),
             Ok(n) => out.advance(n),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
@@ -812,6 +847,7 @@ pub fn flush_direct(io: &Io, out: &mut BytesMut) -> io::Result<bool> {
     while !out.is_empty() {
         match io.try_write_direct(out) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) if n == out.len() => out.clear(),
             Ok(n) => out.advance(n),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),

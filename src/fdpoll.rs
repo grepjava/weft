@@ -8,28 +8,177 @@
 //! poll before it is handed to asyncio, and cleared (re-arming Tokio) when
 //! the OS disagrees.
 
+use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::task::Context;
+use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::task::Poll;
+use std::task::{Context, Wake, Waker};
 
 pub const READ: u32 = 1;
 pub const WRITE: u32 = 2;
 
-pub struct Reg {
-    pub events: u32,
+/// One waker per registration lets a selector tick inspect just the
+/// descriptors that changed, even with thousands of idle asyncio sockets.
+#[derive(Default)]
+struct Pending {
+    fds: BTreeSet<i64>,
+    selector: Option<Waker>,
+}
+
+struct Signal {
+    fd: i64,
+    pending: Arc<Mutex<Pending>>,
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let selector = {
+            let mut pending = self.pending.lock().unwrap();
+            if !pending.fds.insert(self.fd) {
+                return;
+            }
+            pending.selector.clone()
+        };
+        if let Some(w) = selector {
+            w.wake();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Registry {
+    regs: HashMap<i64, Reg>,
+    pending: Arc<Mutex<Pending>>,
+    hinted: Vec<(i64, u32)>,
+    confirmed: Vec<u32>,
+}
+
+impl Registry {
+    /// Must be called inside the runtime's context.
+    pub fn register(&mut self, fd: i64, events: u32) -> io::Result<()> {
+        if self.regs.get(&fd).is_some_and(|r| r.events == events) {
+            return Ok(());
+        }
+        // Drop the old registration before changing interests: epoll
+        // refuses a second ADD for the same descriptor.
+        self.remove(fd);
+        let src = imp::Src::open(fd, events)?;
+        let waker = Waker::from(Arc::new(Signal {
+            fd,
+            pending: self.pending.clone(),
+        }));
+        self.regs.insert(
+            fd,
+            Reg {
+                events,
+                src,
+                waker,
+                index: None,
+            },
+        );
+        // Poll once to arm Tokio even when the socket starts out idle.
+        self.pending.lock().unwrap().fds.insert(fd);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, fd: i64) {
+        if let Some(reg) = self.regs.remove(&fd) {
+            if let Some(index) = reg.index {
+                self.remove_hint(index);
+            }
+            self.pending.lock().unwrap().fds.remove(&fd);
+        }
+    }
+
+    fn remove_hint(&mut self, index: usize) {
+        self.hinted.swap_remove(index);
+        if let Some(&(moved, _)) = self.hinted.get(index) {
+            self.regs.get_mut(&moved).unwrap().index = Some(index);
+        }
+    }
+
+    pub fn has_ready(&self) -> bool {
+        !self.hinted.is_empty()
+    }
+
+    pub fn poll(&mut self, cx: &mut Context<'_>, events: &mut Vec<(i64, u32)>, spins: &mut u32) {
+        if self.regs.is_empty() {
+            return;
+        }
+        // A poll can itself wake a registration. Never hold the lock
+        // across it, and leave those notifications for the next poll.
+        let candidates = {
+            let mut pending = self.pending.lock().unwrap();
+            if !pending
+                .selector
+                .as_ref()
+                .is_some_and(|w| w.will_wake(cx.waker()))
+            {
+                pending.selector = Some(cx.waker().clone());
+            }
+            std::mem::take(&mut pending.fds)
+        };
+        for fd in candidates {
+            // A late wake after close or fd reuse is only a hint. Query
+            // the current registration before reporting anything.
+            if let Some(reg) = self.regs.get_mut(&fd) {
+                let hint = reg.hint(&mut Context::from_waker(&reg.waker));
+                if let Some(index) = reg.index {
+                    self.hinted[index].1 |= hint;
+                } else if hint != 0 {
+                    reg.index = Some(self.hinted.len());
+                    self.hinted.push((fd, hint));
+                }
+            }
+        }
+        if self.hinted.is_empty() {
+            return;
+        }
+        confirm(&self.hinted, &mut self.confirmed);
+        // Keep confirmed descriptors in the level-triggered poll set until
+        // drained. Walk backwards so swap_remove moves only checked entries.
+        for index in (0..self.hinted.len()).rev() {
+            let (fd, hint) = self.hinted[index];
+            let ok = self.confirmed[index];
+            if ok != 0 {
+                events.push((fd, ok));
+            }
+            let stale = hint & !ok;
+            if stale == 0 {
+                continue;
+            }
+            let reg = self.regs.get_mut(&fd).unwrap();
+            if reg.rearm(&mut Context::from_waker(&reg.waker), stale) {
+                // Readiness raced the re-arm. No waker is registered for
+                // those bits, so retain them and check again.
+                if *spins < 8 {
+                    *spins += 1;
+                    cx.waker().wake_by_ref();
+                }
+            } else if ok == 0 {
+                reg.index = None;
+                self.remove_hint(index);
+            } else {
+                self.hinted[index].1 = ok;
+            }
+        }
+    }
+}
+
+struct Reg {
+    events: u32,
     src: imp::Src,
+    waker: Waker,
+    /// Position in Registry::hinted while any interest remains ready.
+    index: Option<usize>,
 }
 
 impl Reg {
-    /// Must be called inside the runtime's context.
-    pub fn new(fd: i64, events: u32) -> io::Result<Reg> {
-        Ok(Reg {
-            events,
-            src: imp::Src::open(fd, events)?,
-        })
-    }
-
     /// Events Tokio believes are ready. Registers the waker for the rest.
     pub fn hint(&self, cx: &mut Context<'_>) -> u32 {
         let mut ready = 0;
@@ -57,7 +206,7 @@ impl Reg {
 }
 
 /// Zero-timeout check of `(fd, events)` pairs; writes confirmed events.
-pub fn confirm(fds: &[(i64, u32)], out: &mut Vec<u32>) {
+fn confirm(fds: &[(i64, u32)], out: &mut Vec<u32>) {
     out.clear();
     out.resize(fds.len(), 0);
     imp::confirm(fds, out);

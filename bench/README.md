@@ -79,3 +79,21 @@ request. `--retained-wait S` sleeps `S` seconds after each run and records
 * Back-to-back runs with thousands of short-lived connections exhaust the
   client's ephemeral ports on Windows (error 10048); space such runs by
   2 minutes.
+
+## Idle application sockets
+
+With the test dependencies and a release build installed, run the following
+from the repository root.
+
+```
+python -m bench.idle_fds 0 1024 4096
+```
+
+The argument counts are idle readers registered with asyncio by one app.
+Each reader uses a local socket pair, so allow two file descriptors per
+reader in addition to the server and client sockets. The raw ASGI route and
+the three FastAPI routes share a single HTTP/1.1 keep-alive connection with
+one outstanding request. The script reports median requests per second over
+five samples after warmup. This isolates selector overhead as the app's pool
+of idle sockets grows. Use the concurrency benchmarks above to measure
+throughput with many inbound HTTP connections.

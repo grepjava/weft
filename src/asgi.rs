@@ -504,7 +504,13 @@ pub fn dispatch(sh: &Shared, ctx: &Rc<AppCtx>, conn: &Rc<Conn>, rbuf: &mut Bytes
         };
     }
     let started = unsafe { start(sh, ctx, conn, &req, http11, seq, &meta) };
-    rbuf.advance(n);
+    // Keep the full read buffer for the next keep-alive request when
+    // there is no buffered body or pipelined request to preserve.
+    if n == rbuf.len() {
+        rbuf.clear();
+    } else {
+        rbuf.advance(n);
+    }
     match started {
         Ok(true) => {
             let st = conn.st.borrow();
@@ -764,10 +770,14 @@ pub unsafe fn fill_request(
         let shown = |h: &&httparse::Header<'_>| {
             scope_header(h.name.as_bytes()) && !meta.hides(h.name.as_bytes())
         };
-        let kept = req.headers.iter().filter(shown).count() + meta.added().count();
+        let visible = req.headers.iter().filter(shown).count();
+        let kept = visible + meta.added().count();
         let list = PyRef::own(PyList_New(kept as Py_ssize_t))?;
         let mut n = 0;
-        for h in req.headers.iter().filter(shown) {
+        // Most requests have no hidden headers. In that case the count
+        // above has already validated the whole list.
+        let all_visible = visible == req.headers.len();
+        for h in req.headers.iter().filter(|h| all_visible || shown(h)) {
             let pair = py::tuple2(sh.header_name(h.name.as_bytes())?, py::bytes(h.value)?)?;
             PyList_SET_ITEM(list.ptr(), n, pair.into_ptr());
             n += 1;
@@ -1191,7 +1201,17 @@ pub unsafe fn http_start(
             ));
         }
         let status = status as u16;
-        let mut head = Vec::with_capacity(256);
+        // Keep the connection's allocation across requests. Header iterators
+        // may reenter send(), so take the buffer out before running Python.
+        let mut head = conn
+            .and_then(|conn| {
+                let mut st = conn.st.borrow_mut();
+                (st.seq == c.seq && st.resp.phase == Phase::Idle)
+                    .then(|| std::mem::take(&mut st.resp.head))
+            })
+            .unwrap_or_default();
+        head.clear();
+        head.reserve(256);
         head.extend_from_slice(b"HTTP/1.1 ");
         push_int(&mut head, status as u64);
         head.push(b' ');
@@ -1271,6 +1291,14 @@ pub unsafe fn http_body(
         }
         let stopping = sh.closing();
         py::with_bytes(body.ptr(), |data| {
+            let mut data = data;
+            if data.len() >= CORK_LIMIT {
+                if st.resp.phase == Phase::Head {
+                    st.write_head(data.len(), more, ctx, &date, stopping);
+                }
+                let sent = st.try_write_payload(conn, data);
+                data = &data[sent..];
+            }
             st.write_body(data, more, ctx, &date, stopping)
         })?;
         if st.out.len() >= CORK_LIMIT && crate::http::flush_st(conn, &mut st).is_err() {

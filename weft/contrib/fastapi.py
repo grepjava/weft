@@ -41,6 +41,7 @@ __all__ = [
     'WebTransportEndpoint',
     'WebTransportRouter',
     'http_version',
+    'index_routes',
     'is_http3',
     'session_from',
     'supports_webtransport',
@@ -190,3 +191,69 @@ class WebTransportRouter(_BaseRouter):
             super().add_route(path, run)
             return handler
         return super().add_route(path, handler)
+
+
+class _RouteView:
+    """Give the framework's own dispatcher a single candidate on a hit."""
+
+    __slots__ = ('router', 'routes')
+
+    def __init__(self, router, route):
+        self.router = router
+        self.routes = (route,)
+
+    def __getattr__(self, name):
+        return getattr(self.router, name)
+
+
+def index_routes(app):
+    """Index a fixed prefix of literal HTTP routes on FastAPI or Starlette.
+
+    Call once after registration, before serving. Keep routes and their methods
+    fixed afterwards. Parameterized routes, mounts and custom matchers end the
+    prefix because they can shadow any later literal. Misses use normal routing.
+    """
+    from starlette.routing import Route, Router, get_route_path
+
+    router = app.router
+    allowed = (Route,)
+    if type(router) is not Router:
+        from fastapi.routing import APIRoute, APIRouter
+
+        if type(router) is not APIRouter:
+            raise TypeError('index_routes requires a standard FastAPI or Starlette router')
+        allowed = (Route, APIRoute)
+
+    original = router.middleware_stack
+    if original != router.app:
+        raise ValueError('index_routes requires an unwrapped router dispatcher')
+    dispatch = type(router).app
+    routes = router.routes
+    size = len(routes)
+    by_path = {}
+    for route in routes:
+        if type(route) not in allowed or route.param_convertors or not route.methods:
+            break
+        methods = by_path.setdefault(route.path, {})
+        view = _RouteView(router, route)
+        for method in route.methods:
+            methods.setdefault(method, view)
+
+    if not by_path:
+        return app
+
+    async def indexed(scope, receive, send):
+        if scope['type'] == 'http' and router.routes is routes and len(routes) == size:
+            path = get_route_path(scope)
+            # A regex ending in $ also matches before a final newline.
+            methods = None if path.endswith('\n') else by_path.get(path)
+            if methods is not None:
+                view = methods.get(scope['method'])
+                if view is not None:
+                    scope.setdefault('router', router)
+                    await dispatch(view, scope, receive, send)
+                    return
+        await original(scope, receive, send)
+
+    router.middleware_stack = indexed
+    return app

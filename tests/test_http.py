@@ -262,3 +262,56 @@ def test_app_errors_reported_once_and_task_semantics_kept(caplog):
     reports = [r for r in caplog.records if r.exc_info and 'boom' in str(r.exc_info[1])]
     assert len(reports) == 2, [r.getMessage() for r in reports]
     assert 'never retrieved' not in text
+
+
+def test_large_fixed_body_and_keep_alive():
+    from tests.conftest import serve_thread
+
+    chunk = bytes(range(256)) * 4096
+
+    async def app(scope, receive, send):
+        if scope['type'] != 'http':
+            return
+        if scope['path'] == '/small':
+            await send({'type': 'http.response.start', 'status': 200})
+            await send({'type': 'http.response.body', 'body': b'ok'})
+            return
+        headers = [(b'content-length', str(4 * len(chunk) + 1).encode()), (b'x-large', b'yes')]
+        await send({'type': 'http.response.start', 'status': 200, 'headers': headers})
+        await send({'type': 'http.response.body', 'body': b'!', 'more_body': True})
+        for i in range(4):
+            await send({'type': 'http.response.body', 'body': chunk, 'more_body': i < 3})
+
+    with serve_thread(app) as url:
+        # A slow reader forces the server to queue the unsent suffix. The
+        # pipelined response must start exactly after the last payload byte.
+        with socket.create_connection(('127.0.0.1', urlparse(url).port), timeout=5) as sock:
+            sock.sendall(
+                b'GET / HTTP/1.1\r\nHost: x\r\n\r\n'
+                b'GET /small HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'
+            )
+            time.sleep(0.05)
+            with sock.makefile('rb') as reader:
+                first, _, rest = reader.read().partition(b'\r\n\r\n')
+            assert b'x-large: yes' in first
+            assert rest.startswith(b'!' + chunk * 4 + b'HTTP/1.1 200 ')
+            second = rest[4 * len(chunk) + 1 :]
+            assert b'x-large:' not in second
+            assert second.endswith(b'\r\n\r\nok')
+
+
+def test_large_body_respects_framing():
+    from tests.conftest import serve_thread
+
+    body = b'abc' + b'x' * 65536
+
+    async def app(scope, receive, send):
+        if scope['type'] != 'http':
+            return
+        await send({'type': 'http.response.start', 'status': 200, 'headers': [(b'content-length', b'3')]})
+        await send({'type': 'http.response.body', 'body': body})
+
+    with serve_thread(app) as url:
+        for method, expected in [(b'GET', b'abc'), (b'HEAD', b'')]:
+            response = raw(url, method + b' / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
+            assert response.split(b'\r\n\r\n', 1)[1] == expected

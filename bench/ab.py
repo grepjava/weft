@@ -1,4 +1,4 @@
-"""Interleaved A/B of Weft builds on the-benchmarker apps.
+"""Interleaved A/B of Weft builds on the-benchmarker and FastAPI apps.
 
 Each arm is a label and a Python interpreter with a Weft build installed.
 Every round runs every arm once per scenario, in an order that alternates
@@ -32,6 +32,12 @@ SCENARIOS = {
     'wsgi': ('tb_wsgi:application', 'wsgi', '/'),
     'asgi': ('tb_asgi:app', 'asgi', '/'),
     'fastapi': ('tb_fastapi:app', 'asgi', '/'),
+    'fastapi-json': ('fastapi_app:app', 'asgi', '/'),
+    'fastapi-user': ('fastapi_app:app', 'asgi', '/users/42'),
+    'fastapi-mw': ('fastapi_mw:app', 'asgi', '/plain'),
+    'bytes-64k': ('fastapi_app:app', 'asgi', '/bytes/64k'),
+    'bytes-1m': ('fastapi_app:app', 'asgi', '/bytes/1m'),
+    'stream': ('fastapi_app:app', 'asgi', '/stream/16/1024'),
     'wsgi-user': ('tb_wsgi:application', 'wsgi', '/user/42'),
     'asgi-user': ('tb_asgi:app', 'asgi', '/user/42'),
 }

@@ -113,6 +113,32 @@ Each server uses one core. With four worker processes (`--set scaling`),
 `GET /` reaches 35,200 requests per second against uvicorn's 24,300, and
 the path parameter endpoint 26,800 against 20,100.
 
+### Large FastAPI and Starlette route tables
+
+For apps with many fixed paths, call `index_routes` once after registering
+routes and before starting the server.
+
+```python
+from weft.contrib.fastapi import index_routes
+
+index_routes(app)
+```
+
+The index looks up the path and method, then runs the framework dispatcher
+with the matching route. Middleware, dependencies and response validation
+still run for every request. Keep route definitions, order and methods fixed
+after indexing. Use the standard router without router-level middleware.
+
+Only the initial run of literal HTTP routes is indexed. A parameterized
+route, mount, included router object or custom matcher ends that run to
+preserve routing precedence. Misses and other scope types use normal routing.
+Small tables and early matches may see little benefit.
+
+Run `python -m bench.route_index 12000` with the test dependencies installed
+to compare the last literal route with and without indexing. The benchmark
+uses one local HTTP/1.1 connection with 16 requests per batch and reports
+the median of five samples after warmup.
+
 ## Install
 
 ```

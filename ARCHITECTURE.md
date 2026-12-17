@@ -66,6 +66,14 @@ weft/
   pinned `yield_now()` future, so runnable server tasks run and the I/O
   driver is polled without blocking.
 
+Each asyncio registration has a Tokio waker that queues its descriptor in
+`fdpoll::Registry`. The selector checks new registrations and woken sockets.
+It keeps confirmed sockets in the poll set while they remain ready, so
+asyncio can read part of a message and get another callback for the rest.
+Once a socket drains, the selector re-arms its waker and skips it until the
+next notification. A socket that stays ready gives the reactor a chance to
+discover other events on the next selector tick.
+
 All server work (accepting, parsing, writing) happens inside `select`, as
 Tokio tasks on the asyncio thread. Tasks call into Python directly, so the
 GIL is held while they run. It is released in Tokio's `on_thread_park` hook,

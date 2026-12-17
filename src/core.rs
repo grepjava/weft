@@ -34,7 +34,7 @@ use tokio::net::TcpListener;
 use tokio::runtime::{LocalOptions, LocalRuntime};
 use tokio::sync::Notify;
 
-use crate::fdpoll::{self, Reg};
+use crate::fdpoll::Registry;
 use crate::http::{self, Conn};
 use crate::py::PyRef;
 
@@ -172,7 +172,7 @@ impl Hasher for Fnv {
 }
 
 pub struct Shared {
-    regs: RefCell<HashMap<i64, Reg>>,
+    regs: RefCell<Registry>,
     /// Wakers queued by Python-side calls, run inside the runtime's context
     /// at the start of the next `select`, where waking a task is a push onto
     /// the local run queue rather than a syscall to unpark the driver.
@@ -194,9 +194,6 @@ pub struct Shared {
     pub stop: Notify,
     /// Raw header name as received -> lowercased `bytes`, bounded.
     hcache: RefCell<HashMap<Box<[u8]>, PyRef, BuildHasherDefault<Fnv>>>,
-    /// Reusable scratch buffers for `poll_regs`.
-    hinted_scratch: RefCell<Vec<(i64, u32)>>,
-    confirmed_scratch: RefCell<Vec<u32>>,
     date: Cell<(u64, [u8; 29])>,
     /// Sends completed without waiting since the last `select`.
     sends: Cell<u32>,
@@ -367,43 +364,6 @@ impl Shared {
         self.date.set((now, buf));
         buf
     }
-
-    fn poll_regs(
-        &self,
-        cx: &mut std::task::Context<'_>,
-        events: &mut Vec<(i64, u32)>,
-        spins: &mut u32,
-    ) {
-        let regs = self.regs.borrow();
-        if regs.is_empty() {
-            return;
-        }
-        let mut hinted = self.hinted_scratch.borrow_mut();
-        hinted.clear();
-        for (&fd, reg) in regs.iter() {
-            let h = reg.hint(cx);
-            if h != 0 {
-                hinted.push((fd, h));
-            }
-        }
-        if hinted.is_empty() {
-            return;
-        }
-        let mut confirmed = self.confirmed_scratch.borrow_mut();
-        fdpoll::confirm(&hinted, &mut confirmed);
-        for (&(fd, hint), &ok) in hinted.iter().zip(confirmed.iter()) {
-            if ok != 0 {
-                events.push((fd, ok));
-            }
-            let stale = hint & !ok;
-            if stale != 0 && regs[&fd].rearm(cx, stale) && *spins < 8 {
-                // Readiness arrived between the check and the re-arm, so no
-                // waker is registered for it: look again.
-                *spins += 1;
-                cx.waker().wake_by_ref();
-            }
-        }
-    }
 }
 
 pub struct Remote {
@@ -435,7 +395,7 @@ impl Core {
         Ok(Core {
             rt,
             sh: Rc::new(Shared {
-                regs: RefCell::new(HashMap::new()),
+                regs: RefCell::new(Registry::default()),
                 deferred: RefCell::new(Vec::new()),
                 soon: RefCell::new(Vec::new()),
                 main_waker: RefCell::new(None),
@@ -448,8 +408,6 @@ impl Core {
                 max_conns: Cell::new(usize::MAX),
                 stop: Notify::new(),
                 hcache: RefCell::new(HashMap::default()),
-                hinted_scratch: RefCell::new(Vec::new()),
-                confirmed_scratch: RefCell::new(Vec::new()),
                 date: Cell::new((0, [0; 29])),
                 sends: Cell::new(0),
                 #[cfg(windows)]
@@ -490,7 +448,11 @@ impl Core {
             let has_deadline = deadline.is_some();
             let mut yielded = pin!(tokio::task::yield_now());
             let mut spins = 0u32;
-            std::future::poll_fn(|cx| {
+            let mut first = true;
+            // One bounded selector pass must inspect all woken descriptors.
+            // Tokio's task budget could otherwise defer later registrations
+            // indefinitely behind a group of always-readable sockets.
+            tokio::task::unconstrained(std::future::poll_fn(|cx| {
                 crate::http::run_flush_soon(sh);
                 sh.run_deferred();
                 {
@@ -499,7 +461,12 @@ impl Core {
                         *w = Some(cx.waker().clone());
                     }
                 }
-                sh.poll_regs(cx, &mut events, &mut spins);
+                // An unread socket could otherwise finish every select on
+                // its first poll, starving the reactor of new readiness.
+                if std::mem::take(&mut first) && sh.regs.borrow().has_ready() {
+                    return yielded.as_mut().poll(cx);
+                }
+                sh.regs.borrow_mut().poll(cx, &mut events, &mut spins);
                 if !events.is_empty() || PY_PENDING.get() {
                     return Poll::Ready(());
                 }
@@ -516,7 +483,7 @@ impl Core {
                     return Poll::Ready(());
                 }
                 Poll::Pending
-            })
+            }))
             .await;
             events
         });
@@ -527,24 +494,15 @@ impl Core {
 
     pub fn register(&self, fd: i64, events: u32) -> std::io::Result<()> {
         let _g = self.rt.enter();
-        let reg = Reg::new(fd, events)?;
-        // Dropping the old registration first: epoll refuses a second ADD.
-        self.sh.regs.borrow_mut().remove(&fd);
-        self.sh.regs.borrow_mut().insert(fd, reg);
-        Ok(())
+        self.sh.regs.borrow_mut().register(fd, events)
     }
 
     pub fn unregister(&self, fd: i64) {
         let _g = self.rt.enter();
-        self.sh.regs.borrow_mut().remove(&fd);
+        self.sh.regs.borrow_mut().remove(fd);
     }
 
     pub fn modify(&self, fd: i64, events: u32) -> std::io::Result<()> {
-        if let Some(r) = self.sh.regs.borrow_mut().get_mut(&fd)
-            && r.events == events
-        {
-            return Ok(());
-        }
         self.register(fd, events)
     }
 
@@ -644,7 +602,7 @@ impl Core {
         #[cfg(windows)]
         sh.acceptor.borrow_mut().take();
         drop(rt);
-        sh.regs.borrow_mut().clear();
+        *sh.regs.borrow_mut() = Registry::default();
         sh.conns.borrow_mut().clear();
         sh.deferred.borrow_mut().clear();
         sh.main_waker.borrow_mut().take();

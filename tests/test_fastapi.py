@@ -98,3 +98,66 @@ def test_concurrent_clients(api):
     with concurrent.futures.ThreadPoolExecutor(16) as ex:
         results = list(ex.map(one, range(16)))
     assert results == [[i + 1] * 10 for i in range(16)]
+
+
+def test_index_routes():
+    from fastapi import Depends, FastAPI, Request
+
+    from weft.contrib.fastapi import index_routes
+
+    app = FastAPI()
+    calls = []
+
+    async def dep(request: Request):
+        assert request.scope['router'] is app.router
+        calls.append(request.url.path)
+        return len(calls)
+
+    @app.get('/literal')
+    async def literal(q: int, number: int = Depends(dep)):
+        return [q, number]
+
+    @app.get('/literal')
+    async def shadowed():
+        return 'wrong'
+
+    @app.post('/literal')
+    async def post():
+        return 'posted'
+
+    @app.get('/{name}')
+    async def dynamic(name: str):
+        return name
+
+    @app.get('/later')
+    async def later():
+        return 'wrong'
+
+    assert index_routes(app) is app
+    with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+        assert client.get('/literal?q=2').json() == [2, 1]
+        assert client.get('/literal?q=3').json() == [3, 2]
+        assert client.get('/literal?q=no').status_code == 422
+        assert client.post('/literal').json() == 'posted'
+        assert client.delete('/literal').status_code == 405
+        assert client.get('/literal/').status_code == 307
+        assert client.get('/later').json() == 'later'
+        assert client.get('/openapi.json').json()['paths']['/literal']['post']
+
+
+def test_index_starlette_routes():
+    from starlette.applications import Starlette
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    from weft.contrib.fastapi import index_routes
+
+    async def hello(request):
+        return PlainTextResponse(str(request.url_for('hello')))
+
+    app = Starlette(routes=[Route('/hello', hello)])
+    index_routes(app)
+    with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+        assert client.get('/hello').text == url + '/hello'
+        assert client.head('/hello').status_code == 200
+        assert client.get('/missing').status_code == 404
