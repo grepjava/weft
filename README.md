@@ -4,11 +4,12 @@
 
 # Weft
 
-Weft is an ASGI and WSGI server for FastAPI, Flask and the rest. It is written
-in Rust on Tokio and runs **inside the Python thread that runs your
-application**: there is no second runtime thread, no queue between Rust and
-Python, and no handoff per request. The HTTP server and asyncio share one
-thread, one event loop, and one wakeup.
+Weft is an ASGI server for FastAPI, Starlette, Django and the rest, with WSGI
+support for Flask and existing sync applications. ASGI is the primary and
+recommended interface: Weft is written in Rust on Tokio and runs **inside the
+Python thread that runs your application**, with no second runtime thread, no
+queue between Rust and Python, and no handoff per request. The HTTP server and
+asyncio share one thread, one event loop, and one wakeup.
 
 ```
 weft app:app
@@ -132,9 +133,9 @@ maturin develop --release
 
 ## Scope
 
-Supported: ASGI 3.0 HTTP (spec 2.4), WebSocket and lifespan; WSGI (PEP
-3333); HTTP/1.0, 1.1, HTTP/2 (h2c prior knowledge, ALPN over TLS) and
-HTTP/3 over QUIC; WebTransport (ASGI `webtransport.*`); TCP and unix
+Supported: ASGI 3.0 HTTP (spec 2.4), WebSocket and lifespan (recommended);
+WSGI (PEP 3333); HTTP/1.0, 1.1, HTTP/2 (h2c prior knowledge, ALPN over TLS)
+and HTTP/3 over QUIC; WebTransport (ASGI `webtransport.*`); TCP and unix
 sockets; TLS (rustls). ACME is left to the reverse proxy (Caddy).
 
 `weft.contrib.ResumableUploads` is the IETF resumable upload protocol
