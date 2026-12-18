@@ -2,6 +2,7 @@
 
 Run python -m bench.fastapi_accelerate with test dependencies installed.
 Add --workload for query parameters, dependencies and response models.
+Add --body for JSON POST requests with model validation.
 Use --query to isolate the native parser on two accelerated routes.
 Four load processes each keep 64 connections open, one request in flight per
 connection. Where possible, pin the server and load to separate CPUs.
@@ -13,22 +14,30 @@ import multiprocessing
 import os
 import statistics
 import time
+from typing import Annotated, NamedTuple
 from urllib.parse import urlsplit
 
 from bench.apps.tb_asgi import app as raw
 from bench.apps.tb_fastapi import app
 from tests.conftest import serve_thread
-from weft.contrib.fastapi import accelerate
+from weft.contrib.fastapi import accelerate, acceleration_report
 
 
-ROUTES = [('GET /', b''), ('GET /user/123', b'123'), ('POST /user', b'')]
+class Case(NamedTuple):
+    route: str
+    expected: bytes
+    payload: bytes = b''
+    status: int = 200
+
+
+ROUTES = [Case('GET /', b''), Case('GET /user/123', b'123'), Case('POST /user', b'')]
 CLIENTS = 4
 SECONDS = 2
 
 
 QUERY_CASES = [
-    ('GET /json/validate?q=2', b'{"q":2,"name":"x","items":[{"i":0},{"i":1}]}'),
-    ('GET /dep?limit=5&offset=10', b'{"user":"Bearer token","limit":5,"offset":10}'),
+    Case('GET /json/validate?q=2', b'{"q":2,"name":"x","items":[{"i":0},{"i":1}]}'),
+    Case('GET /dep?limit=5&offset=10', b'{"user":"Bearer token","limit":5,"offset":10}'),
 ]
 
 
@@ -38,8 +47,34 @@ def workload():
     users = [_user(i).model_dump_json().encode() for i in range(1, 51)]
     return app, [
         *QUERY_CASES,
-        ('GET /users/42', users[41]),
-        ('GET /users?n=50', b'[' + b','.join(users) + b']'),
+        Case('GET /users/42', users[41]),
+        Case('GET /users?n=50', b'[' + b','.join(users) + b']'),
+    ]
+
+
+def body_workload():
+    from fastapi import Depends, FastAPI
+
+    from bench.apps.fastapi_app import Item, User, _ctx, _user, create_item, create_user
+
+    api = FastAPI()
+    api.post('/items')(create_item)
+    api.post('/users', response_model=User, status_code=201)(create_user)
+
+    @api.post('/orders/{uid}')
+    async def order(uid: int, item: Item, context: Annotated[dict, Depends(_ctx)]):
+        return {'id': uid, 'item': item.name, **context}
+
+    item = b'{"name":"a","price":1.5,"tags":["x","y"]}'
+    user = _user(42).model_dump_json().encode()
+    return api, [
+        Case('POST /items', item, item),
+        Case('POST /users', user, user, 201),
+        Case(
+            'POST /orders/42?limit=5&offset=10',
+            b'{"id":42,"item":"a","user":"Bearer token","limit":5,"offset":10}',
+            item,
+        ),
     ]
 
 
@@ -74,14 +109,19 @@ async def load(port):
     sockets = await asyncio.gather(*(asyncio.open_connection('127.0.0.1', port) for _ in range(64)))
     counts = []
     try:
-        for route, body in routes:
-            request = f'{route} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}Content-Length: 0\r\n\r\n'.encode()
+        for route, body, payload, status in routes:
+            headers = extra_headers + ('Content-Type: application/json\r\n' if payload else '')
+            request = (
+                f'{route} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {len(payload)}\r\n\r\n'.encode()
+                + payload
+            )
+            prefix = f'HTTP/1.1 {status} '.encode()
             length = b'\r\ncontent-length: ' + str(len(body)).encode() + b'\r\n'
             samples = []
             for seconds in (1, SECONDS, SECONDS, SECONDS):
                 ready.wait(timeout=30)
                 end = time.monotonic() + seconds
-                tasks = [drive(reader, writer, request, body, length, end) for reader, writer in sockets]
+                tasks = [drive(reader, writer, request, prefix, body, length, end) for reader, writer in sockets]
                 samples.append(sum(await asyncio.gather(*tasks)))
             counts.append(samples[1:])  # discard warmup
     finally:
@@ -90,12 +130,12 @@ async def load(port):
     return counts
 
 
-async def drive(reader, writer, request, body, length, end):
+async def drive(reader, writer, request, prefix, body, length, end):
     count = 0
     while time.monotonic() < end:
         writer.write(request)
         head = await reader.readuntil(b'\r\n\r\n')
-        if not head.startswith(b'HTTP/1.1 200 ') or length not in head.lower():
+        if not head.startswith(prefix) or length not in head.lower():
             raise RuntimeError(head)
         if await reader.readexactly(len(body)) != body:
             raise RuntimeError('unexpected response body')
@@ -113,14 +153,15 @@ def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--workload', action='store_true', help='compare validation, dependency and model routes')
+    mode.add_argument('--body', action='store_true', help='compare JSON body validation and model responses')
     mode.add_argument('--query', action='store_true', help='compare Starlette and native scalar query parsing')
     args = parser.parse_args()
-    if args.workload or args.query:
+    if args.workload or args.query or args.body:
         if args.query:
             cases = QUERY_CASES
             targets = query_targets()
         else:
-            api, cases = workload()
+            api, cases = body_workload() if args.body else workload()
             targets = [('FastAPI', api), ('Accelerated', api)]
         headers = 'Authorization: Bearer token\r\n'
     else:
@@ -137,12 +178,16 @@ def main():
         for name, target in targets:
             if name == 'Accelerated':
                 accelerate(target)
+                if args.body:
+                    rows = acceleration_report(target)['routes']
+                    if len(rows) != len(cases) or any(row['status'] != 'accelerated' for row in rows):
+                        raise RuntimeError(f'JSON routes were not accelerated: {rows}')
             with serve_thread(target) as url:
                 port = urlsplit(url).port
                 results = pool.starmap(client, [(port, cpu) for cpu in pins])
-            for (route, _), counts in zip(cases, zip(*results, strict=True), strict=True):
+            for case, counts in zip(cases, zip(*results, strict=True), strict=True):
                 rates = [sum(sample) / SECONDS for sample in zip(*counts, strict=True)]
-                print(name, route, round(statistics.median(rates)), 'req/s', flush=True)
+                print(name, case.route, round(statistics.median(rates)), 'req/s', flush=True)
 
 
 if __name__ == '__main__':

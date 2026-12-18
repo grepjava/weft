@@ -1,6 +1,7 @@
 """FastAPI handler specialization. Imported only for supported FastAPI versions."""
 
 import inspect
+from json import JSONDecodeError
 from types import UnionType
 from typing import Union, get_args, get_origin
 
@@ -9,6 +10,7 @@ from fastapi.datastructures import DefaultPlaceholder
 from fastapi.dependencies import utils
 from fastapi.dependencies.utils import request_params_to_args
 from fastapi.exceptions import RequestValidationError
+from fastapi.params import Body
 from fastapi.utils import is_body_allowed_for_status_code
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
@@ -33,13 +35,16 @@ _HANDLER_SETTINGS = (
 )
 
 
-def _unsupported(dep):
+def _unsupported(dep, *, body_field=None):
     if not inspect.isfunction(dep.call) or not inspect.iscoroutinefunction(dep.call):
         return 'requires an async function'
     if hasattr(dep.call, '__wrapped__'):
         return 'wrapped function'
-    if dep.body_params:
-        return 'request body'
+    if body_field is None:
+        if dep.body_params:
+            return 'request body in dependency'
+    elif len(dep.body_params) != 1 or dep.body_params[0] is not body_field or type(body_field.field_info) is not Body:
+        return 'requires a single non-embedded endpoint body'
     if (
         dep.request_param_name
         or dep.websocket_param_name
@@ -91,13 +96,11 @@ def _routes(routes, *, report=False, reason=None):
 
 def _candidate(route, app):
     """Return handler inputs, a reason for skipping, or None if already installed."""
-    if route.body_field is not None:
-        return 'request body'
     if route.is_json_stream or route.is_sse_stream:
         return 'streaming response'
     if route.dependant.call is not route.endpoint:
         return 'modified endpoint'
-    reason = _unsupported(route.dependant)
+    reason = _unsupported(route.dependant, body_field=route.body_field)
     if reason:
         return reason
     response_class = route.response_class
@@ -117,6 +120,8 @@ def _candidate(route, app):
     settings = inspect.getclosurevars(original).nonlocals
     if any(key not in settings or settings[key] is not getattr(route, key) for key in _HANDLER_SETTINGS):
         return 'handler settings differ from route metadata'
+    if route.body_field is not None and settings.get('embed_body_fields') is not False:
+        return 'embedded request body'
     if route.dependant.dependencies and settings.get('dependency_overrides_provider') is not app:
         return 'custom dependency overrides provider'
     return original, response_class
@@ -294,6 +299,39 @@ def _context(request, dep):
     return context
 
 
+_FALLBACK = object()
+_BODY_LIMIT_KEY = getattr(routing, 'MAX_BODY_SIZE_SCOPE_KEY', None)
+
+
+async def _json_body(request, dep):
+    # Leave media type negotiation, body limits and missing-body semantics
+    # to the installed FastAPI version. Starlette caches even an empty body.
+    if type(request) is not Request or (_BODY_LIMIT_KEY and _BODY_LIMIT_KEY in request.scope):
+        return _FALLBACK
+    try:
+        if not await request.body():
+            return _FALLBACK
+        if request.headers.get('content-type', '').lower() not in (
+            'application/json',
+            'application/json; charset=utf-8',
+        ):
+            return _FALLBACK
+        return await request.json()
+    except JSONDecodeError as exc:
+        error = {
+            'type': 'json_invalid',
+            'loc': ('body', exc.pos),
+            'msg': 'JSON decode error',
+            'input': {},
+            'ctx': {'error': exc.msg},
+        }
+        raise RequestValidationError([error], body=exc.doc, endpoint_ctx=_context(request, dep)) from exc
+    except routing.HTTPException:
+        raise
+    except Exception as exc:
+        raise routing.HTTPException(status_code=400, detail='There was an error parsing the body') from exc
+
+
 _ENCODE = object()
 
 
@@ -337,6 +375,7 @@ def _handler(route, original, response_class, app):
     calls = [call for _, call, _ in checks[1:]]
     needs_cache = len(set(calls)) != len(calls)
     params = None if solve else _parameters(dep)
+    body_fields = dep.body_params if route.body_field is not None else None
     status = route.status_code or 200
     field = route.response_field
     dump_json = field is not None and isinstance(route.response_class, DefaultPlaceholder)
@@ -345,6 +384,12 @@ def _handler(route, original, response_class, app):
     async def handle(request):
         if telemetry and telemetry() is not None:
             return await original(request)
+
+        body = None
+        if body_fields:
+            body = await _json_body(request, dep)
+            if body is _FALLBACK:
+                return await original(request)
 
         if solve:
             if app.dependency_overrides or not _unchanged(checks):
@@ -358,9 +403,20 @@ def _handler(route, original, response_class, app):
         else:
             values = errors = None
 
+        # FastAPI reads JSON before dependencies, but validates the model
+        # after dependencies and path, query, header and cookie parameters.
+        if body_fields:
+            args, invalid = await utils.request_body_to_args(
+                body_fields=body_fields, received_body=body, embed_body_fields=False
+            )
+            if values is None:
+                values, errors = args, invalid
+            else:
+                values.update(args)
+                errors.extend(invalid)
         if errors:
             # Re-entering the original handler would repeat validators and dependencies.
-            raise RequestValidationError(errors, endpoint_ctx=_context(request, dep))
+            raise RequestValidationError(errors, body=body, endpoint_ctx=_context(request, dep))
         result = await endpoint(**values) if values else await endpoint()
         if isinstance(result, Response):
             return result

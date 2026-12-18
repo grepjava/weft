@@ -9,7 +9,20 @@ from typing import Annotated
 import fastapi
 import httpx
 import pytest
-from fastapi import APIRouter, Cookie, Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response, Security
+from fastapi import (
+    APIRouter,
+    Body,
+    Cookie,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+    Security,
+)
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.routing import APIRoute
@@ -160,7 +173,7 @@ def test_skip_complex_and_custom_routes():
         return {'name': 'public', 'secret': True}
 
     @app.post('/body')
-    async def body(data: Public):
+    async def body(data: Annotated[Public, Body(embed=True)]):
         return data
 
     @app.get('/injected')
@@ -188,7 +201,7 @@ def test_skip_complex_and_custom_routes():
     assert before == [r.app for r in app.routes]
     report = {row['path']: row for row in acceleration_report(app)['routes']}
     assert all(row['status'] == 'skipped' for row in report.values())
-    assert report['/body']['reason'] == 'request body'
+    assert 'embedded' in report['/body']['reason']
     assert 'injected' in report['/injected']['reason']
     assert 'async' in report['/sync']['reason']
     assert report['/custom']['reason'] == 'custom route class'
@@ -197,6 +210,143 @@ def test_skip_complex_and_custom_routes():
         assert client.post('/body', json={}).status_code == 422
         assert client.get('/injected').headers['X-Path'] == '/injected'
         assert client.get('/wrapped').status_code == 401
+
+
+def test_json_body_validation_and_dependency_order(monkeypatch):
+    app = FastAPI()
+    seen = []
+
+    def record(value):
+        seen.append(('validate', value))
+        return value
+
+    class Item(BaseModel):
+        count: Annotated[int, BeforeValidator(record), Field(gt=0)]
+
+    async def authorize(token: Annotated[str, Header()]):
+        seen.append(('authorize', token))
+        if token != 'ok':
+            raise HTTPException(403)
+        return token
+
+    @app.post('/items/{uid}', status_code=201, response_model=Item)
+    async def create(uid: int, item: Item, q: int, token: Annotated[str, Depends(authorize)]):
+        seen.append(('create', uid, q, token))
+        return {'count': item.count, 'hidden': True}
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return JSONResponse([exc.errors(), exc.body, exc.endpoint_path, exc.endpoint_function], status_code=422)
+
+    def exercise():
+        seen.clear()
+        with serve_thread(app, root_path='/api') as url, httpx.Client(base_url=url) as client:
+
+            def post(data, path='/items/1?q=2', token='ok'):
+                response = client.post(path, headers={'content-type': 'application/json', 'token': token}, content=data)
+                return response.status_code, response.content
+
+            responses = [
+                post(b'{"count":"3"}'),
+                post(b'{"count":0}', '/items/bad?q=x'),
+                post(b'{"count":4}', token='denied'),
+                post(b'{bad', token='denied'),
+                post(b'null'),
+                post(b'[]'),
+                post(b'\xff'),
+            ]
+            return responses, seen.copy()
+
+    expected = exercise()
+    assert [status for status, _ in expected[0]] == [201, 422, 403, 422, 422, 422, 400]
+    accelerate(app)
+    assert acceleration_report(app)['routes'][0]['status'] == 'accelerated'
+
+    standard = fastapi.routing.solve_dependencies
+    requests = []
+
+    async def track(**kwargs):
+        if isinstance(kwargs.get('request'), Request):
+            requests.append(kwargs['request'].url.path)
+        return await standard(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fastapi.routing, 'solve_dependencies', track)
+        assert exercise() == expected
+        assert requests == []
+    app.dependency_overrides[authorize] = lambda: 'override'
+    with serve_thread(app) as url:
+        response = httpx.post(url + '/items/4?q=1', json={'count': 5})
+        assert (response.status_code, response.json()) == (201, {'count': 5})
+        assert seen.count(('create', 4, 1, 'override')) == 1
+
+
+@pytest.mark.parametrize('strict', [False, True])
+def test_optional_json_body_and_media_types(strict):
+    app = FastAPI(strict_content_type=strict)
+
+    @app.post('/')
+    async def data(value: Annotated[dict | None, Body()] = None):
+        return value
+
+    def exercise():
+        with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+            results = []
+            for content_type in (
+                None,
+                'application/json',
+                'Application/JSON; charset=UTF-8',
+                'application/vnd.api+json',
+                'text/plain',
+            ):
+                headers = {'content-type': content_type} if content_type else {}
+                for data in (b'', b'null', b'{"id":42}', b'{'):
+                    response = client.post('/', headers=headers, content=data)
+                    results.append((response.status_code, response.content))
+            return results
+
+    expected = exercise()
+    accelerate(app)
+    assert acceleration_report(app)['routes'][0]['status'] == 'accelerated'
+    assert exercise() == expected
+
+
+def test_body_dependencies_and_multiple_bodies_keep_standard_handler():
+    app = FastAPI()
+
+    async def payload(data: dict):
+        return data
+
+    @app.post('/dep')
+    async def depends(data: Annotated[dict, Depends(payload)]):
+        return data
+
+    @app.post('/multiple')
+    async def multiple(first: dict, second: dict):
+        return [first, second]
+
+    before = [r.app for r in app.routes]
+    accelerate(app)
+    assert before == [r.app for r in app.routes]
+    with serve_thread(app) as url:
+        assert httpx.post(url + '/dep', json={'ok': True}).json() == {'ok': True}
+        assert httpx.post(url + '/multiple', json={'first': {}, 'second': {}}).json() == [{}, {}]
+
+
+@pytest.mark.skipif('max_body_size' not in inspect.signature(FastAPI).parameters, reason='no app body limit')
+def test_json_body_app_limit():
+    app = FastAPI(max_body_size=8)
+
+    @app.post('/')
+    async def data(value: dict):
+        return value
+
+    accelerate(app)
+    with serve_thread(app) as url:
+        assert httpx.post(url + '/', json={}).json() == {}
+        headers = {'content-type': 'application/json'}
+        response = httpx.post(url + '/', content=iter([b'{"id":', b'123}']), headers=headers)
+        assert response.status_code == 413
 
 
 def test_active_telemetry_uses_original_handler():

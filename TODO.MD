@@ -46,6 +46,10 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
   groups. Keep FastAPI's handling of missing values, aliases and defaults.
 - [x] Speed up plain JSON responses without a response model. Test private
   SQLAlchemy keys, non-string keys, nested data and custom serializers.
+- [x] Accelerate single JSON request bodies. Compare validation errors,
+  authorization order, content types, overrides and body limits with FastAPI.
+  Measure model POSTs and nested dependencies with
+  `python -m bench.fastapi_accelerate --body`.
 
 ## Phase 3 — Native acceleration
 

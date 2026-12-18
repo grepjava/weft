@@ -145,6 +145,13 @@ Queries with percent escapes, plus signs, non-ASCII bytes or list parameters
 use Starlette's parser. The ASGI server always passes through the original
 query bytes.
 
+The adapter handles a single JSON body parameter declared on the endpoint.
+Starlette reads and decodes the body, then FastAPI validates it after the
+dependencies and other parameters run. This applies to nonempty requests
+with `Content-Type: application/json` or `application/json; charset=utf-8`.
+Other content types, empty bodies and requests subject to FastAPI body
+limits use the standard handler.
+
 For routes without a response model, Weft copies plain JSON lists and
 string-keyed dictionaries directly before rendering. FastAPI still handles
 values that need conversion, deeply nested data and keys beginning with
@@ -168,7 +175,8 @@ versions, the report includes `fastapi_version`, sets `supported` to `False`
 and returns an empty route list.
 
 Keep route definitions fixed after setup. The adapter supports default JSON,
-`JSONResponse` and `PlainTextResponse` routes. A request body, injected
+`JSONResponse` and `PlainTextResponse` routes. Forms, files, embedded or
+multiple body fields, body parameters declared in dependencies, injected
 `Request`, `Response` or background tasks, a sync or generator dependency,
 security scopes, explicit dependency scopes or concurrency limits keep the
 whole route on FastAPI's standard handler. Custom wrappers, active telemetry
@@ -188,7 +196,10 @@ Run `python -m bench.fastapi_accelerate` with the test dependencies installed
 to compare raw ASGI and FastAPI with and without acceleration on three small
 HTTP routes. Add `--workload` to compare FastAPI with and without acceleration
 on query validation, nested dependencies and single- and 50-user model
-responses. Use `--query` to compare the native parser with Starlette's
+responses. Use `--body` for JSON POSTs with model validation, including
+an order route with path parameters and nested dependencies. The benchmark
+checks the expected status code and response bytes on each request.
+Use `--query` to compare the native parser with Starlette's
 parser while keeping the rest of the adapter enabled on both apps.
 
 Run `python -m bench.fastapi_mixed` to measure throughput, server CPU time per

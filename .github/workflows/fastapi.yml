@@ -3,6 +3,8 @@ name: FastAPI adapter compatibility
 on:
   pull_request:
     paths:
+      - 'src/lib.rs'
+      - 'weft/_weft.pyi'
       - 'weft/contrib/**'
       - 'tests/test_fastapi_accelerate.py'
       - 'bench/apps/tb_fastapi.py'
