@@ -41,6 +41,7 @@ __all__ = [
     'WebTransportEndpoint',
     'WebTransportRouter',
     'accelerate',
+    'acceleration_report',
     'http_version',
     'index_routes',
     'is_http3',
@@ -55,20 +56,46 @@ def accelerate(app):
     Call after registering routes, before serving. Keep route definitions
     fixed afterwards. Unsupported routes and FastAPI versions stay unchanged.
     """
+    _, supported = _check_app(app, 'accelerate')
+    if supported:
+        from ._fastapi import specialize
+
+        specialize(app)
+    return app
+
+
+def acceleration_report(app):
+    """Describe installed, eligible and skipped FastAPI HTTP handlers without replacing them.
+
+    This is a setup-time snapshot. Individual requests can still fall back to
+    FastAPI, for example when telemetry or dependency overrides are active.
+    Unsupported versions are reported without inspecting private route data.
+    """
+    version, supported = _check_app(app, 'acceleration_report')
+    routes = []
+    if supported:
+        from ._fastapi import describe_routes
+
+        routes = describe_routes(app)
+    return {'fastapi_version': version, 'supported': supported, 'routes': routes}
+
+
+def _check_app(app, operation):
     import fastapi
 
     if not isinstance(app, fastapi.FastAPI):
-        raise TypeError('accelerate requires a FastAPI application')
+        raise TypeError(f'{operation} requires a FastAPI application')
 
     # The adapter depends on FastAPI's handler structure. Review new versions
     # before enabling it, without restricting what Weft itself can serve.
     version = fastapi.__version__.split('.')
-    if len(version) == 3 and all(part.isdecimal() for part in version):
-        if version[0] == '0' and 141 <= int(version[1]) <= 168:
-            from ._fastapi import specialize
-
-            specialize(app)
-    return app
+    supported = (
+        len(version) == 3
+        and all(part.isdecimal() for part in version)
+        and version[0] == '0'
+        and 141 <= int(version[1]) <= 168
+    )
+    return fastapi.__version__, supported
 
 
 class WebTransportEndpoint:

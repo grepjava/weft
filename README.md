@@ -139,13 +139,40 @@ serialization, including Pydantic's direct JSON output. Middleware and exception
 handlers still run. Direct `Response` objects pass through and Weft never caches
 endpoint results.
 
+For routes without a response model, Weft copies plain JSON lists and
+string-keyed dictionaries directly before rendering. FastAPI still handles
+values that need conversion, deeply nested data and keys beginning with
+`_sa` that may contain private SQLAlchemy state.
+
+Use `acceleration_report(app)` before or after `accelerate(app)` to inspect
+FastAPI HTTP routes without replacing any handlers.
+
+```python
+from weft.contrib.fastapi import acceleration_report
+
+report = acceleration_report(app)
+for route in report["routes"]:
+    print(route["methods"], route["path"], route["status"], route["reason"])
+```
+
+The report marks routes as `eligible`, `accelerated` or `skipped` and gives a
+reason for each skipped route. It describes the handlers installed at setup.
+Individual requests can still use FastAPI's standard handler. On unsupported
+versions, the report includes `fastapi_version`, sets `supported` to `False`
+and returns an empty route list.
+
 Keep route definitions fixed after setup. The adapter supports default JSON,
 `JSONResponse` and `PlainTextResponse` routes. A request body, injected
 `Request`, `Response` or background tasks, a sync or generator dependency,
 security scopes, explicit dependency scopes or concurrency limits keep the
-whole route on FastAPI's standard handler. Custom wrappers and included
-router objects stay untouched. Active telemetry and dependency overrides
-also use the standard handler for affected routes.
+whole route on FastAPI's standard handler. Custom wrappers, active telemetry
+and dependency overrides also use the standard handler for affected routes.
+
+For `include_router()`, Weft specializes each inclusion separately when
+FastAPI stores a handler for it. The same router can have different prefixes,
+authentication requirements and response classes in different places. Weft
+leaves the shared router unchanged. FastAPI versions that build these
+handlers per request keep their standard behavior.
 
 This opt-in adapter uses FastAPI internals and only activates on stable
 FastAPI 0.141.x through 0.168.x. Other versions continue serving normally.
@@ -155,8 +182,13 @@ Run `python -m bench.fastapi_accelerate` with the test dependencies installed
 to compare raw ASGI and FastAPI with and without acceleration on three small
 HTTP routes. Add `--workload` to compare FastAPI with and without acceleration
 on query validation, nested dependencies and single- and 50-user model
-responses. These routes use in-memory data. Measure database and network
-calls separately in your own application.
+responses.
+
+Run `python -m bench.fastapi_mixed` to measure throughput, server CPU time per
+request and p99 latency across four routes on an included router with CORS
+middleware. One in four requests reads from a local in-memory SQLite database.
+The benchmark checks status codes, response bodies and CORS headers. Measure
+remote database and network calls separately in your own application.
 
 ### Large FastAPI and Starlette route tables
 

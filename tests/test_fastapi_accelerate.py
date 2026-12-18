@@ -2,6 +2,8 @@
 
 import asyncio
 import inspect
+from datetime import date
+from enum import Enum
 from typing import Annotated
 
 import fastapi
@@ -15,7 +17,7 @@ from pydantic import BaseModel, BeforeValidator, Field, field_serializer
 from starlette.background import BackgroundTask
 
 from tests.conftest import serve_thread
-from weft.contrib.fastapi import accelerate, index_routes
+from weft.contrib.fastapi import accelerate, acceleration_report, index_routes
 
 
 def test_accelerate_benchmarker_routes():
@@ -184,6 +186,13 @@ def test_skip_complex_and_custom_routes():
     before = [r.app for r in app.routes]
     accelerate(app)
     assert before == [r.app for r in app.routes]
+    report = {row['path']: row for row in acceleration_report(app)['routes']}
+    assert all(row['status'] == 'skipped' for row in report.values())
+    assert report['/body']['reason'] == 'request body'
+    assert 'injected' in report['/injected']['reason']
+    assert 'async' in report['/sync']['reason']
+    assert report['/custom']['reason'] == 'custom route class'
+    assert report['/wrapped']['reason'] == 'wrapped route handler'
     with serve_thread(app) as url, httpx.Client(base_url=url) as client:
         assert client.post('/body', json={}).status_code == 422
         assert client.get('/injected').headers['X-Path'] == '/injected'
@@ -229,6 +238,7 @@ def test_unknown_fastapi_version_is_unchanged(monkeypatch):
 
     original = app.routes[-1].app
     monkeypatch.setattr(fastapi, '__version__', '1.0.0')
+    assert acceleration_report(app) == {'fastapi_version': '1.0.0', 'supported': False, 'routes': []}
     assert accelerate(app) is app
     assert app.routes[-1].app is original
 
@@ -477,3 +487,251 @@ def test_changed_route_metadata_cannot_remove_response_filter():
     assert route.app is original
     with serve_thread(app) as url:
         assert httpx.get(url + '/').json() == {'name': 'alice'}
+
+
+def test_inclusions_keep_distinct_auth_prefixes_and_response_classes():
+    app = FastAPI()
+    shared = APIRouter()
+    private = APIRouter()
+    calls = []
+
+    async def authorize(tenant: int, token: Annotated[str, Header()] = ''):
+        calls.append(('auth', tenant, token))
+        if token != f'key-{tenant}':
+            raise HTTPException(403)
+
+    async def allow():
+        calls.append('override')
+
+    @shared.get('/items/{item}')
+    async def get_item(item: int):
+        calls.append(('item', item))
+        return str(item)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return JSONResponse([exc.errors(), exc.endpoint_path], status_code=422)
+
+    app.include_router(shared, prefix='/public')
+    private.include_router(shared, prefix='/private', default_response_class=PlainTextResponse)
+    app.include_router(private, prefix='/tenant/{tenant}', dependencies=[Depends(authorize)])
+    source = shared.routes[0].app
+    branches = app.router.routes[-2:]
+    contexts = [next(branch.effective_route_contexts()) for branch in branches]
+    before = [getattr(ctx, 'app', None) for ctx in contexts]
+    schema = app.openapi()
+
+    def exercise():
+        calls.clear()
+        with serve_thread(app, root_path='/api') as url, httpx.Client(base_url=url) as client:
+            path = '/tenant/3/private/items/'
+            public = client.get('/public/items/7')
+            assert (public.content, public.headers['content-type']) == (b'"7"', 'application/json')
+            assert client.get(path + '7').status_code == 403
+            assert client.get(path + '7', headers={'token': 'key-4'}).status_code == 403
+            allowed = client.get(path + '7', headers={'token': 'key-3'})
+            assert allowed.content == b'7' and allowed.headers['content-type'].startswith('text/plain')
+            invalid = client.get(path + 'no', headers={'token': 'key-3'})
+            assert invalid.status_code == 422
+            assert invalid.json()[1] == 'GET /api/tenant/{tenant}/private/items/{item}'
+            assert client.post(path + '7').status_code == 405
+            app.dependency_overrides[authorize] = allow
+            assert client.get(path + '8').content == b'8'
+            app.dependency_overrides.clear()
+            assert client.get(path + '8').status_code == 403
+            assert client.get('/public/items/9').content == b'"9"'
+            return calls.copy(), invalid.content
+
+    expected = exercise()
+    accelerate(app)
+    after = [getattr(ctx, 'app', None) for ctx in contexts]
+    for old, new in zip(before, after, strict=True):
+        if old is None:
+            assert new is None
+        else:
+            assert new is not old
+    accelerate(app)
+    assert after == [getattr(ctx, 'app', None) for ctx in contexts]
+    assert shared.routes[0].app is source
+    app.openapi_schema = None
+    assert app.openapi() == schema
+    assert exercise() == expected
+
+
+@pytest.mark.skipif(
+    'max_body_size' not in inspect.signature(FastAPI.include_router).parameters, reason='no router limit'
+)
+def test_inherited_body_limit_stays_on_included_handler():
+    app = FastAPI()
+    router = APIRouter()
+
+    @router.post('/')
+    async def index():
+        return 'ok'
+
+    app.include_router(router, prefix='/limited', max_body_size=1)
+    app.include_router(router, prefix='/unlimited')
+    limited, unlimited = (next(branch.effective_route_contexts()) for branch in app.router.routes[-2:])
+    original = limited.app, unlimited.app
+    accelerate(app)
+    assert limited.app is original[0]
+    assert unlimited.app is not original[1]
+    rows = acceleration_report(app)['routes']
+    assert rows[0]['reason'] == 'body limit'
+    assert rows[1]['status'] == 'accelerated'
+    with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+        assert client.post('/limited/', content=b'xx').status_code == 413
+        assert client.post('/unlimited/', content=b'xx').json() == 'ok'
+
+
+def test_report_is_read_only_and_tracks_included_handlers():
+    app = FastAPI()
+    shared = APIRouter()
+    nested = APIRouter()
+
+    def token():
+        raise AssertionError('report must not call dependencies')
+
+    @app.api_route('/direct', methods=['PUT', 'GET'])
+    @shared.get('/items')
+    async def items():
+        raise AssertionError('report must not call endpoints')
+
+    @app.get('/private', dependencies=[Depends(token)])
+    async def private():
+        pass
+
+    nested.include_router(shared, prefix='/nested')
+    app.include_router(nested, prefix='/api')
+    ctx = next(app.router.routes[-1].effective_route_contexts())
+    original = getattr(ctx, 'app', None)
+    direct = app.router.routes[-3]
+    handler = direct.app
+    report = acceleration_report(app)
+    assert report['supported'] and report['fastapi_version'] == fastapi.__version__
+    first, second, third = report['routes']
+    assert first == {'path': '/direct', 'methods': ['GET', 'PUT'], 'status': 'eligible', 'reason': None}
+    assert second['status'] == 'skipped' and 'dependency token' in second['reason']
+    assert third['path'] == '/api/nested/items'
+    assert third['status'] == ('eligible' if original else 'skipped')
+    assert direct.app is handler and getattr(ctx, 'app', None) is original
+    accelerate(app)
+    after = acceleration_report(app)
+    assert after['routes'][0]['status'] == 'accelerated'
+    assert after['routes'][1] == second
+    if original:
+        assert after['routes'][2]['status'] == 'accelerated'
+    else:
+        assert 'per request' in after['routes'][2]['reason']
+    assert acceleration_report(app) == after
+
+
+def test_plain_json_and_fastapi_conversions_match():
+    app = FastAPI()
+    calls = []
+
+    class Colour(str, Enum):
+        RED = 'red'
+
+    class Item(BaseModel):
+        name: str = Field(serialization_alias='label')
+
+        @field_serializer('name')
+        def uppercase(self, value):
+            calls.append(value)
+            return value.upper()
+
+    @app.get('/{case}')
+    async def data(case: str):
+        calls.append(case)
+        if case == 'simple':
+            return [{'unicode': '雪🌲', 'values': [True, False, None, -0.0, 2**80, 'a\nb']}, [], {}]
+        if case == 'filtered':
+            return {'ok': [{'_sa_instance_state': 'private', 'kept': 1}], '_safe': 2}
+        if case == 'deep':
+            result = {'_sa_private': 'hidden'}
+            for _ in range(12):
+                result = [result]
+            return result
+        if case == 'keys':
+            return {1: 'one', '1': 'last', None: [Colour.RED, date(2026, 1, 1)]}
+        return {'items': [Item(name='widget')], 'tuple': (1, 2)}
+
+    def exercise():
+        calls.clear()
+        with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+            responses = [client.get('/' + case) for case in ('simple', 'filtered', 'deep', 'keys', 'model')]
+        assert all(r.status_code == 200 for r in responses)
+        assert calls == ['simple', 'filtered', 'deep', 'keys', 'model', 'widget']
+        return [r.content for r in responses]
+
+    expected = exercise()
+    assert expected[1] == b'{"ok":[{"kept":1}]}'
+    assert b'hidden' not in expected[2]
+    accelerate(app)
+    assert acceleration_report(app)['routes'][0]['status'] == 'accelerated'
+    assert exercise() == expected
+
+
+def test_scalar_defaults_and_optional_headers_match():
+    app = FastAPI()
+    calls = []
+
+    def record(value):
+        calls.append(value)
+        return value
+
+    async def auth(authorization: Annotated[str | None, Header(), BeforeValidator(record)] = None):
+        return authorization
+
+    @app.get('/')
+    async def query(
+        q: Annotated[int, BeforeValidator(record)],
+        token: Annotated[str | None, Depends(auth)],
+        size: Annotated[int, BeforeValidator(record), Query(validate_default=True)] = 10,
+    ):
+        return [q, token, size]
+
+    def exercise():
+        calls.clear()
+        with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+            responses = [
+                client.get('/?q=1', headers=[('authorization', 'first'), ('authorization', 'second')]),
+                client.get('/?q=2&size=4'),
+                client.get('/?size=bad'),
+                client.get('/?q=bad'),
+            ]
+        assert [r.status_code for r in responses] == [200, 200, 422, 422]
+        return [r.content for r in responses], calls.copy()
+
+    expected = exercise()
+    accelerate(app)
+    assert acceleration_report(app)['routes'][0]['status'] == 'accelerated'
+    assert exercise() == expected
+
+
+def test_scalar_groups_with_aliased_and_repeated_values():
+    app = FastAPI()
+
+    @app.get('/{item}')
+    async def read(
+        item: int,
+        tags: Annotated[list[int], Query(alias='tag')],
+        x_token: Annotated[str, Header()],
+        session: Annotated[int, Cookie()],
+    ):
+        return [item, tags, x_token, session]
+
+    def exercise():
+        with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+            valid = client.get('/3?tag=4&tag=5', headers={'x-token': 'abc', 'cookie': 'session=6'})
+            assert valid.json() == [3, [4, 5], 'abc', 6]
+            invalid = client.get('/bad?tag=no', headers={'x_token': 'wrong', 'cookie': 'session=bad'})
+            assert invalid.status_code == 422
+            assert [error['loc'][0] for error in invalid.json()['detail']] == ['path', 'query', 'header', 'cookie']
+            return valid.content, invalid.content
+
+    expected = exercise()
+    accelerate(app)
+    assert acceleration_report(app)['routes'][0]['status'] == 'accelerated'
+    assert exercise() == expected

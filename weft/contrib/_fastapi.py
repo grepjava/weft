@@ -1,9 +1,12 @@
-"""FastAPI handler specialization. Imported only by accelerate()."""
+"""FastAPI handler specialization. Imported only for supported FastAPI versions."""
 
 import inspect
+from types import UnionType
+from typing import Union, get_args, get_origin
 
 from fastapi import routing
 from fastapi.datastructures import DefaultPlaceholder
+from fastapi.dependencies import utils
 from fastapi.dependencies.utils import request_params_to_args
 from fastapi.exceptions import RequestValidationError
 from fastapi.utils import is_body_allowed_for_status_code
@@ -27,23 +30,33 @@ _HANDLER_SETTINGS = (
 )
 
 
-def _eligible(dep):
-    return (
-        inspect.isfunction(dep.call)
-        and inspect.iscoroutinefunction(dep.call)
-        and not hasattr(dep.call, '__wrapped__')
-        and not dep.body_params
-        and not dep.request_param_name
-        and not dep.websocket_param_name
-        and not dep.http_connection_param_name
-        and not dep.response_param_name
-        and not dep.background_tasks_param_name
-        and not dep.security_scopes_param_name
-        and not dep.own_oauth_scopes
-        and not dep.parent_oauth_scopes
-        and getattr(dep, 'concurrency', None) is None
-        and all(child.scope is None and _eligible(child) for child in dep.dependencies)
-    )
+def _unsupported(dep):
+    if not inspect.isfunction(dep.call) or not inspect.iscoroutinefunction(dep.call):
+        return 'requires an async function'
+    if hasattr(dep.call, '__wrapped__'):
+        return 'wrapped function'
+    if dep.body_params:
+        return 'request body'
+    if (
+        dep.request_param_name
+        or dep.websocket_param_name
+        or dep.http_connection_param_name
+        or dep.response_param_name
+        or dep.background_tasks_param_name
+    ):
+        return 'injected request, connection, response or background tasks'
+    if dep.security_scopes_param_name or dep.own_oauth_scopes or dep.parent_oauth_scopes:
+        return 'security scopes'
+    if getattr(dep, 'concurrency', None) is not None:
+        return 'concurrency limit'
+    for child in dep.dependencies:
+        if child.scope is not None:
+            return 'explicit dependency scope'
+        reason = _unsupported(child)
+        if reason:
+            name = child.name or (child.call.__name__ if inspect.isfunction(child.call) else '<unnamed>')
+            return f'dependency {name} ({reason})'
+    return None
 
 
 def _from_factory(func, factory):
@@ -51,61 +64,115 @@ def _from_factory(func, factory):
     return inspect.isfunction(func) and inspect.isfunction(factory) and func.__code__ in factory.__code__.co_consts
 
 
-def specialize(app):
-    for route in app.router.routes:
-        if (
-            type(route) is not routing.APIRoute
-            or route.body_field is not None
-            or route.is_json_stream
-            or route.is_sse_stream
-        ):
+def _routes(routes, *, report=False, reason=None):
+    # One APIRouter can be included many times with different dependencies,
+    # prefixes and response classes. Never patch its shared source routes.
+    included = getattr(routing, '_IncludedRouter', None)
+    context = getattr(routing, '_EffectiveRouteContext', None)
+    for route in routes:
+        if type(route) is included:
+            skip = reason
+            if type(route.original_router) is not routing.APIRouter:
+                skip = 'custom router'
+            elif not hasattr(context, 'app'):
+                skip = 'FastAPI builds the included handler per request'
+            if report or not skip:
+                yield from _routes(route.effective_candidates(), report=report, reason=skip)
             continue
-        if route.dependant.call is not route.endpoint or not _eligible(route.dependant):
-            continue
-        response_class = route.response_class
-        if isinstance(response_class, DefaultPlaceholder):
-            response_class = response_class.value
-        if response_class is not JSONResponse and response_class is not PlainTextResponse:
-            continue
+        source = route.original_route if type(route) is context else route
+        if type(source) is routing.APIRoute:
+            yield route, reason
+        elif report and isinstance(source, routing.APIRoute):
+            yield route, 'custom route class'
 
-        # Only replace FastAPI's own request_response(get_request_handler(...)).
-        # Leave body limits, instrumentation, custom wrappers and previously
-        # accelerated routes intact. Included routers have their own contexts.
-        if not _from_factory(route.app, routing.request_response):
-            continue
-        original = inspect.getclosurevars(route.app).nonlocals.get('f')
-        if not _from_factory(original, routing.get_request_handler):
-            continue
-        settings = inspect.getclosurevars(original).nonlocals
-        if any(key not in settings or settings[key] is not getattr(route, key) for key in _HANDLER_SETTINGS):
-            continue
-        if route.dependant.dependencies and settings.get('dependency_overrides_provider') is not app:
-            continue
-        route.app = routing.request_response(_handler(route, original, response_class, app))
+
+def _candidate(route, app):
+    """Return handler inputs, a reason for skipping, or None if already installed."""
+    if route.body_field is not None:
+        return 'request body'
+    if route.is_json_stream or route.is_sse_stream:
+        return 'streaming response'
+    if route.dependant.call is not route.endpoint:
+        return 'modified endpoint'
+    reason = _unsupported(route.dependant)
+    if reason:
+        return reason
+    response_class = route.response_class
+    if isinstance(response_class, DefaultPlaceholder):
+        response_class = response_class.value
+    if response_class is not JSONResponse and response_class is not PlainTextResponse:
+        return 'unsupported response class'
+
+    # Only replace FastAPI's own request_response(get_request_handler(...)).
+    if not _from_factory(route.app, routing.request_response):
+        return 'body limit' if getattr(route, 'max_body_size', None) is not None else 'wrapped route handler'
+    original = inspect.getclosurevars(route.app).nonlocals.get('f')
+    if _from_factory(original, _handler):
+        return None
+    if not _from_factory(original, routing.get_request_handler):
+        return 'custom request handler'
+    settings = inspect.getclosurevars(original).nonlocals
+    if any(key not in settings or settings[key] is not getattr(route, key) for key in _HANDLER_SETTINGS):
+        return 'handler settings differ from route metadata'
+    if route.dependant.dependencies and settings.get('dependency_overrides_provider') is not app:
+        return 'custom dependency overrides provider'
+    return original, response_class
+
+
+def specialize(app):
+    for route, _ in _routes(app.router.routes):
+        candidate = _candidate(route, app)
+        if isinstance(candidate, tuple):
+            original, response_class = candidate
+            route.app = routing.request_response(_handler(route, original, response_class, app))
+
+
+def describe_routes(app):
+    rows = []
+    for route, reason in _routes(app.router.routes, report=True):
+        candidate = reason or _candidate(route, app)
+        if isinstance(candidate, str):
+            status, reason = 'skipped', candidate
+        else:
+            status = 'accelerated' if candidate is None else 'eligible'
+        rows.append({'path': route.path, 'methods': sorted(route.methods), 'status': status, 'reason': reason})
+    return rows
 
 
 def _scalar_parameters(fields, name):
-    """Bind validators for plain scalar names. Leave defaults and aliases to FastAPI."""
+    """Bind scalar validators and leave missing values to FastAPI."""
+    if not hasattr(utils, '_get_multidict_value') or not hasattr(utils, '_validate_value_with_model_field'):
+        return None
     bindings = []
     for field in fields:
         info = field.field_info
+        annotation = info.annotation
+        if get_origin(annotation) in (Union, UnionType):
+            args = [arg for arg in get_args(annotation) if arg is not type(None)]
+            if len(args) == 1:
+                annotation = args[0]
         if (
-            info.annotation not in (int, str, float, bool)
+            annotation not in (int, str, float, bool)
             or field.alias != field.name
             or info.validation_alias is not None
+            or info.default_factory is not None
+            or (not info.is_required() and type(info.default) not in (int, str, float, bool, type(None)))
         ):
             return None
-        bindings.append((field.name, field.validate, (info.in_.value, field.name)))
+        bindings.append((field.name, field, field.validate, (info.in_.value, field.name)))
 
     def validate(request):
         source = getattr(request, name)
-        # Decide before calling any validator, including user-provided ones.
-        for key, _, _ in bindings:
-            if key not in source or source[key] is None:
-                return request_params_to_args(fields, source)
         values, errors = {}, []
-        for key, check, loc in bindings:
-            value, invalid = check(source[key], values, loc=loc)
+        for key, field, check, loc in bindings:
+            raw = source.get(key)
+            if raw is None:
+                # FastAPI versions differ on whether defaults are applied
+                # during extraction or validation, and on validate_default.
+                raw = utils._get_multidict_value(field, source, alias=key)
+                value, invalid = utils._validate_value_with_model_field(field=field, value=raw, values=values, loc=loc)
+            else:
+                value, invalid = check(raw, values, loc=loc)
             if invalid:
                 errors.extend(invalid)
             else:
@@ -115,9 +182,20 @@ def _scalar_parameters(fields, name):
     return validate
 
 
+def _parameter_group(fields, name):
+    validate = _scalar_parameters(fields, name)
+    if validate:
+        return validate
+
+    def general(request):
+        return request_params_to_args(fields, getattr(request, name))
+
+    return general
+
+
 def _parameters(dep):
     groups = [
-        (fields, name)
+        _parameter_group(fields, name)
         for fields, name in (
             (dep.path_params, 'path_params'),
             (dep.query_params, 'query_params'),
@@ -129,21 +207,12 @@ def _parameters(dep):
     if not groups:
         return None
     if len(groups) == 1:
-        fields, name = groups[0]
-        if name in ('path_params', 'query_params'):
-            validate = _scalar_parameters(fields, name)
-            if validate:
-                return validate
-
-        def single(request):
-            return request_params_to_args(fields, getattr(request, name))
-
-        return single
+        return groups[0]
 
     def multiple(request):
         values, errors = {}, []
-        for fields, name in groups:
-            args, invalid = request_params_to_args(fields, getattr(request, name))
+        for validate in groups:
+            args, invalid = validate(request)
             values.update(args)
             errors.extend(invalid)
         return values, errors
@@ -155,6 +224,17 @@ def _plan(dep, checks):
     """Bind the dependency tree once. Only values and errors belong to a request."""
     params = _parameters(dep)
     checks.append((dep, dep.call, tuple(dep.dependencies)))
+    if not dep.dependencies:
+        # Leaf validators already return the keyword dictionary we need.
+        async def leaf(request, cache, errors):
+            if params is None:
+                return None
+            args, invalid = params(request)
+            errors.extend(invalid)
+            return args
+
+        return leaf
+
     children = [(child.name, child.call, child.use_cache, _plan(child, checks)) for child in dep.dependencies]
 
     async def solve(request, cache, errors):
@@ -168,11 +248,12 @@ def _plan(dep, checks):
                 continue
             # Eligibility excludes scopes and callable objects, so a function
             # alone identifies its cache entry. Uncached calls can seed it.
-            if use_cache and call in cache:
+            if cache is not None and use_cache and call in cache:
                 result = cache[call]
             else:
-                result = await call(**args)
-                cache.setdefault(call, result)
+                result = await call(**args) if args else await call()
+                if cache is not None:
+                    cache.setdefault(call, result)
             if name is not None:
                 values[name] = result
         if params:
@@ -201,11 +282,48 @@ def _context(request, dep):
     return context
 
 
+_ENCODE = object()
+
+
+def _plain_json(value, depth=0):
+    """Copy plain JSON trees without invoking user code. Defer all conversions to FastAPI."""
+    kind = type(value)
+    if value is None or kind is str or kind is int or kind is bool or kind is float:
+        return value
+    # Bound speculative work on deeply nested or cyclic values. Take a
+    # snapshot so changes to shared containers cannot bypass key filtering.
+    if depth >= 8:
+        return _ENCODE
+    if kind is dict:
+        result = {}
+        for key, item in value.items():
+            if type(key) is not str or key.startswith('_sa'):
+                return _ENCODE
+            encoded = _plain_json(item, depth + 1)
+            if encoded is _ENCODE:
+                return _ENCODE
+            result[key] = encoded
+        return result
+    if kind is list:
+        items = []
+        for item in value:
+            encoded = _plain_json(item, depth + 1)
+            if encoded is _ENCODE:
+                return _ENCODE
+            items.append(encoded)
+        return items
+    return _ENCODE
+
+
 def _handler(route, original, response_class, app):
     dep = route.dependant
     endpoint = dep.call
     checks = []
     solve = _plan(dep, checks) if dep.dependencies else None
+    # Only repeated dependencies can produce a cache hit. The first entry
+    # describes the endpoint, which is never part of the dependency cache.
+    calls = [call for _, call, _ in checks[1:]]
+    needs_cache = len(set(calls)) != len(calls)
     params = None if solve else _parameters(dep)
     status = route.status_code or 200
     field = route.response_field
@@ -220,7 +338,7 @@ def _handler(route, original, response_class, app):
             if app.dependency_overrides or not _unchanged(checks):
                 return await original(request)
             errors = []
-            values = await solve(request, {}, errors)
+            values = await solve(request, {} if needs_cache else None, errors)
         elif dep.dependencies or dep.call is not endpoint:
             return await original(request)
         elif params:
@@ -236,7 +354,9 @@ def _handler(route, original, response_class, app):
             return result
 
         if field is None:
-            content = await routing.serialize_response(field=None, response_content=result)
+            content = _plain_json(result)
+            if content is _ENCODE:
+                content = await routing.serialize_response(field=None, response_content=result)
         else:
             # Keep FastAPI's response validation, filtering and Pydantic JSON bytes.
             content = await routing.serialize_response(

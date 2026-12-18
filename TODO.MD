@@ -17,11 +17,13 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
 - [x] Add a compatibility workflow covering both ends of the FastAPI range
   with two Starlette and Pydantic combinations.
 - [ ] Review handler changes before widening the version range.
-- [ ] Evaluate included routers using each inclusion's effective dependencies,
-  prefixes and response settings. Test one router mounted with different
-  authentication requirements.
-- [ ] Measure mixed traffic with middleware, database calls and dependencies.
-  Track throughput, CPU per request, p99 latency and errors.
+- [x] Specialize stored handlers for included routers. Test the same router
+  under different prefixes, authentication rules, body limits and response
+  classes, including nested routers.
+- [x] Measure throughput, CPU per request, p99 latency and errors with CORS,
+  async dependencies and SQLite reads using `python -m bench.fastapi_mixed`.
+- [ ] Repeat the mixed workload against a networked database and compare
+  connection pool wait times with request processing time.
 
 ## Phase 2 — Validation and serialization
 
@@ -33,8 +35,15 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
   per-request caching, overrides, validation failures and authorization.
 - [x] Compare query, dependency and model routes over HTTP with
   `python -m bench.fastapi_accelerate --workload`.
-- [ ] Measure and reduce per-request Python allocations in dependency plans.
-- [ ] Report which routes use acceleration and why others keep their handlers.
+- [x] Reduce peak traced memory in dependency plans by reusing leaf argument
+  dictionaries and skipping the cache when no dependencies repeat.
+- [x] Report eligible, accelerated and skipped HTTP routes with
+  `weft.contrib.fastapi.acceleration_report(app)`. Include the reason for
+  each skipped route.
+- [x] Bind validators for optional scalar parameters and mixed parameter
+  groups. Keep FastAPI's handling of missing values, aliases and defaults.
+- [x] Speed up plain JSON responses without a response model. Test private
+  SQLAlchemy keys, non-string keys, nested data and custom serializers.
 
 ## Phase 3 — Native acceleration
 
