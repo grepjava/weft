@@ -256,12 +256,69 @@ class _RouteView:
         return getattr(self.router, name)
 
 
+def _route_segments(route):
+    """Find literal segments whose position is fixed for every matching URL."""
+    from starlette.convertors import FloatConvertor, IntegerConvertor, StringConvertor, UUIDConvertor
+
+    single = (StringConvertor, IntegerConvertor, FloatConvertor, UUIDConvertor)
+    fixed_width = all(type(c) in single for c in route.param_convertors.values())
+    choices = []
+    for position, part in enumerate(route.path.split('/')):
+        if '{' in part:
+            # A path or custom converter may consume any number of slashes.
+            # In that case only use the prefix before the first parameter.
+            if not fixed_width:
+                break
+        elif part:
+            choices.append((position, part))
+    # Every HTTP route starts with '/'. Routes without a fixed segment
+    # must compete with every other candidate, including literal paths.
+    return choices or [(0, '')]
+
+
+def _dynamic_lookup(entries):
+    from collections import Counter
+    from heapq import merge
+
+    # Pick one selective key per route. For /orgs/{org}/orders/{id},
+    # 'orders' usually eliminates many more candidates than 'orgs'.
+    counts = Counter(key for _, _, choices in entries for key in choices)
+    tables = {}
+    for order, view, choices in entries:
+        position, part = min(choices, key=counts.get)
+        table = tables.setdefault(position, {})
+        table.setdefault(part, []).append((order, view))
+    limit = max(tables) + 1
+
+    def lookup(path, method, literal):
+        parts = path.split('/', limit)
+        groups = []
+        for position, table in tables.items():
+            if position < len(parts):
+                group = table.get(parts[position])
+                if group:
+                    groups.append(group)
+        if groups:
+            candidates = groups[0] if len(groups) == 1 else merge(*groups)
+            for order, view in candidates:
+                if literal and order > literal[0]:
+                    break
+                route = view.routes[0]
+                # Probe only the regex. The framework runs converters once,
+                # and resolves partial matches (including 405s) itself.
+                if route.path_regex.match(path):
+                    return view if method in route.methods else None
+        return literal[1] if literal else None
+
+    return lookup
+
+
 def index_routes(app):
-    """Index a fixed prefix of literal HTTP routes on FastAPI or Starlette.
+    """Index a fixed prefix of standard HTTP routes on FastAPI or Starlette.
 
     Call once after registration, before serving. Keep routes and their methods
-    fixed afterwards. Parameterized routes, mounts and custom matchers end the
-    prefix because they can shadow any later literal. Misses use normal routing.
+    fixed afterwards. Mounts and custom matchers end the indexed prefix.
+    Misses and ambiguous method matches use normal routing.
     """
     from starlette.routing import Route, Router, get_route_path
 
@@ -281,24 +338,35 @@ def index_routes(app):
     routes = router.routes
     size = len(routes)
     by_path = {}
-    for route in routes:
-        if type(route) not in allowed or route.param_convertors or not route.methods:
+    dynamic = []
+    for order, route in enumerate(routes):
+        if type(route) not in allowed or not route.methods or 'matches' in vars(route):
             break
-        methods = by_path.setdefault(route.path, {})
         view = _RouteView(router, route)
+        if route.param_convertors:
+            dynamic.append((order, view, _route_segments(route)))
+            continue
+        methods = by_path.setdefault(route.path, {})
         for method in route.methods:
-            methods.setdefault(method, view)
+            methods.setdefault(method, (order, view))
 
-    if not by_path:
+    if not by_path and not dynamic:
         return app
+    lookup = _dynamic_lookup(dynamic) if dynamic else None
+    first_dynamic = dynamic[0][0] if dynamic else size
 
     async def indexed(scope, receive, send):
         if scope['type'] == 'http' and router.routes is routes and len(routes) == size:
             path = get_route_path(scope)
             # A regex ending in $ also matches before a final newline.
-            methods = None if path.endswith('\n') else by_path.get(path)
-            if methods is not None:
-                view = methods.get(scope['method'])
+            if not path.endswith('\n'):
+                method = scope['method']
+                methods = by_path.get(path)
+                literal = methods.get(method) if methods else None
+                if lookup and (not literal or literal[0] > first_dynamic):
+                    view = lookup(path, method, literal)
+                else:
+                    view = literal[1] if literal else None
                 if view is not None:
                     scope.setdefault('router', router)
                     await dispatch(view, scope, receive, send)

@@ -50,6 +50,9 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
   authorization order, content types, overrides and body limits with FastAPI.
   Measure model POSTs and nested dependencies with
   `python -m bench.fastapi_accelerate --body`.
+- [x] Index parameterized routes in FastAPI and Starlette. Test route order,
+  converters, method mismatches, redirects and mounts. Compare early and late
+  hits with `python -m bench.route_index 1000 --dynamic --accelerate`.
 
 ## Phase 3 — Native acceleration
 

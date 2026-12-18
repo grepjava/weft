@@ -220,8 +220,9 @@ three two-second samples after a one-second warmup.
 
 ### Large FastAPI and Starlette route tables
 
-For apps with many fixed paths, call `index_routes` once after registering
-routes and before starting the server.
+For apps with many literal or parameterized paths, call `index_routes` once
+after registering routes and before starting the server. It works independently
+of `accelerate` and the two can be used together.
 
 ```python
 from weft.contrib.fastapi import index_routes
@@ -229,20 +230,28 @@ from weft.contrib.fastapi import index_routes
 index_routes(app)
 ```
 
-The index looks up the path and method, then runs the framework dispatcher
-with the matching route. Middleware, dependencies and response validation
-still run for every request. Keep route definitions, order and methods fixed
-after indexing. Use the standard router without router-level middleware.
+Literal paths use a dictionary lookup. For parameterized routes, the index
+chooses a fixed segment that rules out as many other routes as possible.
+For example, `/orgs/{org}/orders/{id}` can use `orders` to distinguish it
+from `/orgs/{org}/users/{id}`. Candidates are checked in registration order.
+The framework still converts path parameters, runs dependencies and validates
+responses. A wildcard registered before a literal path retains precedence.
 
-Only the initial run of literal HTTP routes is indexed. A parameterized
-route, mount, included router object or custom matcher ends that run to
-preserve routing precedence. Misses and other scope types use normal routing.
-Small tables and early matches may see little benefit.
+Use a standard router without router-level middleware and keep routes, order
+and methods fixed after indexing. A mount, included router object or custom
+matcher ends the indexed prefix. Misses, ambiguous methods and non-HTTP
+requests use the standard dispatcher. Small tables, early matches and routes
+with few distinguishing segments can see a small slowdown.
 
 Run `python -m bench.route_index 12000` with the test dependencies installed
 to compare the last literal route with and without indexing. The benchmark
 uses one local HTTP/1.1 connection with 16 requests per batch and reports
 the median of five samples after warmup.
+
+Run `python -m bench.route_index 1000 --dynamic --accelerate` to compare the
+first and last parameterized routes with and without indexing. This uses
+one worker, 256 persistent connections and the median of three two-second
+samples after warmup. Omit `--accelerate` to test standard FastAPI handlers.
 
 ## Install
 

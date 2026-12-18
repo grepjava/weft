@@ -1,8 +1,8 @@
-"""Run with python -m bench.route_index [number of literal routes]."""
+"""Run with python -m bench.route_index [number of routes] [--dynamic]."""
 
+import argparse
 import socket
 import statistics
-import sys
 import time
 from urllib.parse import urlsplit
 
@@ -12,7 +12,7 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
 from tests.conftest import serve_thread
-from weft.contrib.fastapi import index_routes
+from weft.contrib.fastapi import accelerate, acceleration_report, index_routes
 
 
 async def raw(scope, receive, send):
@@ -27,6 +27,14 @@ async def endpoint(request):
 
 async def fast_endpoint():
     return PlainTextResponse('ok')
+
+
+async def dynamic_endpoint(request):
+    return PlainTextResponse(request.path_params['org'] + str(request.path_params['item_id']))
+
+
+async def fast_dynamic_endpoint(org: str, item_id: int):
+    return PlainTextResponse(org + str(item_id))
 
 
 def measure(app, path, count):
@@ -54,13 +62,52 @@ def measure(app, path, count):
     return statistics.median(samples[1:])
 
 
-def main(n):
+def enable_acceleration(api, n):
+    rows = acceleration_report(accelerate(api))['routes']
+    if len(rows) != n or any(row['status'] != 'accelerated' for row in rows):
+        raise RuntimeError('FastAPI acceleration unavailable for the benchmark routes')
+
+
+def dynamic(n, accelerated):
+    from bench.fastapi_accelerate import Case, compare
+
+    paths = [f'/orgs/{{org}}/items/{i}/{{item_id:int}}' for i in range(n)]
+    starlette = Starlette(routes=[Route(path, dynamic_endpoint) for path in paths])
+    api = FastAPI()
+    for path in paths:
+        api.get(path)(fast_dynamic_endpoint)
+    if accelerated:
+        enable_acceleration(api, n)
+
+    def targets():
+        for name, app in [('Starlette', starlette), ('Accelerated FastAPI' if accelerated else 'FastAPI', api)]:
+            yield name, app
+            yield f'Indexed {name}', index_routes(app)
+
+    cases = [Case(f'GET /orgs/acme/items/{i}/042', b'acme42') for i in dict.fromkeys((0, n - 1))]
+    compare(targets(), cases)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('n', type=int, nargs='?', default=5000)
+    parser.add_argument('--dynamic', action='store_true', help='match a literal segment between two parameters')
+    parser.add_argument('--accelerate', action='store_true', help='enable FastAPI acceleration for both measurements')
+    args = parser.parse_args()
+    n = args.n
+    if n < 1:
+        parser.error('number of routes must be positive')
+    if args.dynamic:
+        dynamic(n, args.accelerate)
+        return
     print('Raw ASGI', round(measure(raw, '/foo', 32000)), 'req/s', flush=True)
     paths = [f'/items/{i}' for i in range(n)]
     starlette = Starlette(routes=[Route(path, endpoint) for path in paths])
     api = FastAPI()
     for path in paths:
         api.get(path)(fast_endpoint)
+    if args.accelerate:
+        enable_acceleration(api, n)
     for app in (starlette, api):
         baseline = measure(app, paths[-1], 160)
         print(type(app).__name__, round(baseline), 'req/s', flush=True)
@@ -71,4 +118,4 @@ def main(n):
 
 
 if __name__ == '__main__':
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 5000)
+    main()

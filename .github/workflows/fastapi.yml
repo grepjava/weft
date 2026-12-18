@@ -7,6 +7,7 @@ on:
       - 'weft/_weft.pyi'
       - 'weft/contrib/**'
       - 'tests/test_fastapi_accelerate.py'
+      - 'tests/test_route_index.py'
       - 'bench/apps/tb_fastapi.py'
       - 'pyproject.toml'
       - '.github/workflows/fastapi.yml'
@@ -42,4 +43,4 @@ jobs:
             'starlette==${{ matrix.starlette }}' \
             'pydantic==${{ matrix.pydantic }}'
           maturin develop --locked
-          python -m pytest -q tests/test_fastapi_accelerate.py
+          python -m pytest -q tests/test_fastapi_accelerate.py tests/test_route_index.py

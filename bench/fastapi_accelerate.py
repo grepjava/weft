@@ -149,25 +149,8 @@ def client(port, cpu):
     return asyncio.run(asyncio.wait_for(load(port), timeout=90))
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--workload', action='store_true', help='compare validation, dependency and model routes')
-    mode.add_argument('--body', action='store_true', help='compare JSON body validation and model responses')
-    mode.add_argument('--query', action='store_true', help='compare Starlette and native scalar query parsing')
-    args = parser.parse_args()
-    if args.workload or args.query or args.body:
-        if args.query:
-            cases = QUERY_CASES
-            targets = query_targets()
-        else:
-            api, cases = body_workload() if args.body else workload()
-            targets = [('FastAPI', api), ('Accelerated', api)]
-        headers = 'Authorization: Bearer token\r\n'
-    else:
-        cases = ROUTES
-        targets = [('Raw ASGI', raw), ('FastAPI', app), ('Accelerated', app)]
-        headers = ''
+def compare(targets, cases, headers=''):
+    """Measure each app before advancing the iterator to configure the next."""
     cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else []
     pins = [None] * CLIENTS
     ctx = multiprocessing.get_context('spawn')
@@ -176,18 +159,42 @@ def main():
             os.sched_setaffinity(0, {cpus[0]})
             pins = cpus[2 : 2 * CLIENTS + 1 : 2]
         for name, target in targets:
-            if name == 'Accelerated':
-                accelerate(target)
-                if args.body:
-                    rows = acceleration_report(target)['routes']
-                    if len(rows) != len(cases) or any(row['status'] != 'accelerated' for row in rows):
-                        raise RuntimeError(f'JSON routes were not accelerated: {rows}')
             with serve_thread(target) as url:
                 port = urlsplit(url).port
                 results = pool.starmap(client, [(port, cpu) for cpu in pins])
             for case, counts in zip(cases, zip(*results, strict=True), strict=True):
                 rates = [sum(sample) / SECONDS for sample in zip(*counts, strict=True)]
                 print(name, case.route, round(statistics.median(rates)), 'req/s', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--workload', action='store_true', help='compare validation, dependency and model routes')
+    mode.add_argument('--body', action='store_true', help='compare JSON body validation and model responses')
+    mode.add_argument('--query', action='store_true', help='compare Starlette and native scalar query parsing')
+    args = parser.parse_args()
+    headers = 'Authorization: Bearer token\r\n'
+    if args.query:
+        compare(query_targets(), QUERY_CASES, headers)
+        return
+    if args.workload or args.body:
+        api, cases = body_workload() if args.body else workload()
+    else:
+        api, cases, headers = app, ROUTES, ''
+
+    def targets():
+        if not (args.workload or args.body):
+            yield 'Raw ASGI', raw
+        yield 'FastAPI', api
+        accelerate(api)
+        if args.body:
+            rows = acceleration_report(api)['routes']
+            if len(rows) != len(cases) or any(row['status'] != 'accelerated' for row in rows):
+                raise RuntimeError(f'JSON routes were not accelerated: {rows}')
+        yield 'Accelerated', api
+
+    compare(targets(), cases, headers)
 
 
 if __name__ == '__main__':
