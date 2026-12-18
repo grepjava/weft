@@ -131,17 +131,21 @@ async def get_user(id: int):
 accelerate(app)
 ```
 
-For simple async functions with only path parameters or no arguments, Weft
-skips the general dependency solver. FastAPI still validates path parameters
-and serializes returned data. Direct `Response` objects pass through unchanged.
-Middleware and exception handlers still run. Each request calls the endpoint
-once after successful validation. Responses are never cached.
+Weft prepares a plan for eligible async endpoints and their nested async
+dependencies. It runs dependencies in order and respects `Depends(use_cache=...)`
+within each request. Path, query, header and cookie values still go through
+FastAPI's validators. FastAPI handles response model validation, filtering and
+serialization, including Pydantic's direct JSON output. Middleware and exception
+handlers still run. Direct `Response` objects pass through and Weft never caches
+endpoint results.
 
-Keep route definitions fixed after setup. Routes with dependencies, response
-models, injected arguments, request bodies, query, header or cookie parameters,
-custom route classes or wrappers keep their standard handlers. The helper
-skips included router objects and defers to FastAPI during active telemetry.
-It supports the default JSON and plain text response classes.
+Keep route definitions fixed after setup. The adapter supports default JSON,
+`JSONResponse` and `PlainTextResponse` routes. A request body, injected
+`Request`, `Response` or background tasks, a sync or generator dependency,
+security scopes, explicit dependency scopes or concurrency limits keep the
+whole route on FastAPI's standard handler. Custom wrappers and included
+router objects stay untouched. Active telemetry and dependency overrides
+also use the standard handler for affected routes.
 
 This opt-in adapter uses FastAPI internals and only activates on stable
 FastAPI 0.141.x through 0.168.x. Other versions continue serving normally.
@@ -149,8 +153,10 @@ Weft itself has no FastAPI dependency.
 
 Run `python -m bench.fastapi_accelerate` with the test dependencies installed
 to compare raw ASGI and FastAPI with and without acceleration on three small
-HTTP routes. Measure your own application separately, especially when most
-requests involve dependencies, database queries or network calls.
+HTTP routes. Add `--workload` to compare FastAPI with and without acceleration
+on query validation, nested dependencies and single- and 50-user model
+responses. These routes use in-memory data. Measure database and network
+calls separately in your own application.
 
 ### Large FastAPI and Starlette route tables
 

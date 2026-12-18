@@ -10,12 +10,13 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
   path parameters. Reuse FastAPI's validators and data serializer.
 - [x] Preserve middleware, exception handling, OpenAPI, background tasks and
   direct responses. Avoid caching results or repeating endpoint calls.
-- [x] Leave authenticated, dependency-driven, wrapped and model-validated
-  routes on the standard path. Check overrides, telemetry and body limits.
+- [x] Keep wrapped routes on the standard path. Check authentication,
+  overrides, telemetry and body limits.
 - [x] Compare raw ASGI, FastAPI and accelerated FastAPI on the three benchmarker
   routes with `python -m bench.fastapi_accelerate`.
-- [ ] Automate compatibility tests across FastAPI, Starlette and Pydantic
-  versions. Review handler changes before widening the version range.
+- [x] Add a compatibility workflow covering both ends of the FastAPI range
+  with two Starlette and Pydantic combinations.
+- [ ] Review handler changes before widening the version range.
 - [ ] Evaluate included routers using each inclusion's effective dependencies,
   prefixes and response settings. Test one router mounted with different
   authentication requirements.
@@ -24,10 +25,16 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
 
 ## Phase 2 — Validation and serialization
 
-- [ ] Profile query parsing and response-model validation separately. Compare
-  against FastAPI's existing Pydantic JSON serialization.
-- [ ] Test model filtering, aliases, exclusions, custom serializers and error
-  responses against standard FastAPI before extending eligibility.
+- [x] Profile query parsing and response-model validation separately. Reuse
+  FastAPI's Pydantic JSON serialization and bind simple scalar validators.
+- [x] Test model filtering, aliases, exclusions, custom serializers and error
+  responses against standard FastAPI.
+- [x] Precompute nested async dependency calls. Test execution order,
+  per-request caching, overrides, validation failures and authorization.
+- [x] Compare query, dependency and model routes over HTTP with
+  `python -m bench.fastapi_accelerate --workload`.
+- [ ] Measure and reduce per-request Python allocations in dependency plans.
+- [ ] Report which routes use acceleration and why others keep their handlers.
 
 ## Phase 3 — Native acceleration
 

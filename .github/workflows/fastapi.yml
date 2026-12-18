@@ -1,0 +1,43 @@
+name: FastAPI adapter compatibility
+
+on:
+  pull_request:
+    paths:
+      - 'weft/contrib/**'
+      - 'tests/test_fastapi_accelerate.py'
+      - 'bench/apps/tb_fastapi.py'
+      - 'pyproject.toml'
+      - '.github/workflows/fastapi.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fastapi: '0.141.1'
+            starlette: '0.52.1'
+            pydantic: '2.14.0'
+          - fastapi: '0.168.1'
+            starlette: '1.10.0'
+            pydantic: '2.14.4'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Build Weft and run FastAPI parity tests
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --group build --group test \
+            'fastapi==${{ matrix.fastapi }}' \
+            'starlette==${{ matrix.starlette }}' \
+            'pydantic==${{ matrix.pydantic }}'
+          maturin develop --locked
+          python -m pytest -q tests/test_fastapi_accelerate.py
