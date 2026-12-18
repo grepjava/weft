@@ -2,6 +2,7 @@
 
 Run python -m bench.fastapi_accelerate with test dependencies installed.
 Add --workload for query parameters, dependencies and response models.
+Use --query to isolate the native parser on two accelerated routes.
 Four load processes each keep 64 connections open, one request in flight per
 connection. Where possible, pin the server and load to separate CPUs.
 """
@@ -25,16 +26,41 @@ CLIENTS = 4
 SECONDS = 2
 
 
+QUERY_CASES = [
+    ('GET /json/validate?q=2', b'{"q":2,"name":"x","items":[{"i":0},{"i":1}]}'),
+    ('GET /dep?limit=5&offset=10', b'{"user":"Bearer token","limit":5,"offset":10}'),
+]
+
+
 def workload():
     from bench.apps.fastapi_app import _user, app
 
     users = [_user(i).model_dump_json().encode() for i in range(1, 51)]
     return app, [
-        ('GET /json/validate?q=2', b'{"q":2,"name":"x","items":[{"i":0},{"i":1}]}'),
-        ('GET /dep?limit=5&offset=10', b'{"user":"Bearer token","limit":5,"offset":10}'),
+        *QUERY_CASES,
         ('GET /users/42', users[41]),
         ('GET /users?n=50', b'[' + b','.join(users) + b']'),
     ]
+
+
+def query_targets():
+    from unittest.mock import patch
+
+    from fastapi import FastAPI
+
+    from bench.apps.fastapi_app import validate, with_dependencies
+    from weft.contrib import _fastapi
+
+    def build(parser):
+        api = FastAPI()
+        api.get('/json/validate')(validate)
+        api.get('/dep')(with_dependencies)
+        # The adapter binds the parser at setup. Neither app is patched
+        # while serving requests.
+        with patch.object(_fastapi, '_simple_query', parser):
+            return accelerate(api)
+
+    return [('Starlette parser', build(None)), ('Native parser', build(_fastapi._simple_query))]
 
 
 def init_client(barrier, cases, headers):
@@ -85,11 +111,17 @@ def client(port, cpu):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--workload', action='store_true', help='compare validation, dependency and model routes')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--workload', action='store_true', help='compare validation, dependency and model routes')
+    mode.add_argument('--query', action='store_true', help='compare Starlette and native scalar query parsing')
     args = parser.parse_args()
-    if args.workload:
-        api, cases = workload()
-        targets = [('FastAPI', api), ('Accelerated', api)]
+    if args.workload or args.query:
+        if args.query:
+            cases = QUERY_CASES
+            targets = query_targets()
+        else:
+            api, cases = workload()
+            targets = [('FastAPI', api), ('Accelerated', api)]
         headers = 'Authorization: Bearer token\r\n'
     else:
         cases = ROUTES

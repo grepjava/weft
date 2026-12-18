@@ -4,6 +4,8 @@ __version__: str
 EVENT_READ: int
 EVENT_WRITE: int
 
+def _simple_query(query: bytes, /) -> dict[str, str] | None: ...
+
 class Worker:
     """A Tokio runtime serving ASGI or WSGI, driven as an asyncio selector.
 

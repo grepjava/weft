@@ -840,12 +840,51 @@ static mut SLOTS: [PyModuleDef_Slot; SLOTS_LEN] = [
     },
 ];
 
+// Only for callers that need the last value of each key. Leave decoding and
+// multi-value semantics to the caller's normal query parser.
+method!(simple_query, |_module, args, nargs| {
+    nargs_exact("_simple_query", nargs, 1)?;
+    if PyBytes_CheckExact(*args) == 0 {
+        return Ok(py::none());
+    }
+    py::with_bytes(*args, |query| {
+        if query
+            .iter()
+            .any(|&b| !b.is_ascii() || b == b'%' || b == b'+')
+        {
+            return Ok(py::none());
+        }
+        let values = PyRef::own(PyDict_New())?;
+        for pair in query.split(|&b| b == b'&').filter(|s| !s.is_empty()) {
+            let (key, value) = match pair.iter().position(|&b| b == b'=') {
+                Some(i) => (&pair[..i], &pair[i + 1..]),
+                None => (pair, &[][..]),
+            };
+            let key = py::str_ascii(key)?;
+            py::dict_set(values.ptr(), key.ptr(), py::str_ascii(value)?)?;
+        }
+        Ok(values)
+    })?
+});
+
+static mut MODULE_METHODS: [PyMethodDef; 2] = [
+    PyMethodDef {
+        ml_name: c"_simple_query".as_ptr(),
+        ml_meth: PyMethodDefPointer {
+            PyCFunctionFast: simple_query,
+        },
+        ml_flags: METH_FASTCALL,
+        ml_doc: ptr::null(),
+    },
+    PyMethodDef::zeroed(),
+];
+
 static mut MODULE_DEF: PyModuleDef = PyModuleDef {
     m_base: PyModuleDef_HEAD_INIT,
     m_name: c"_weft".as_ptr(),
     m_doc: c"ASGI server on Tokio, running in the asyncio thread.".as_ptr(),
     m_size: 0,
-    m_methods: ptr::null_mut(),
+    m_methods: (&raw mut MODULE_METHODS).cast(),
     m_slots: (&raw mut SLOTS).cast(),
     m_traverse: None,
     m_clear: None,

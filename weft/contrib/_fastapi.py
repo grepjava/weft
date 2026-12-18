@@ -10,7 +10,10 @@ from fastapi.dependencies import utils
 from fastapi.dependencies.utils import request_params_to_args
 from fastapi.exceptions import RequestValidationError
 from fastapi.utils import is_body_allowed_for_status_code
+from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
+
+from weft._weft import _simple_query
 
 
 # FastAPI captures these when registering the route. A later metadata edit
@@ -161,8 +164,17 @@ def _scalar_parameters(fields, name):
             return None
         bindings.append((field.name, field, field.validate, (info.in_.value, field.name)))
 
+    parse = _simple_query if name == 'query_params' else None
+
     def validate(request):
-        source = getattr(request, name)
+        # Only scalar fields use the last occurrence of each key. Respect
+        # cached request data, and leave encoded input to Starlette.
+        if parse and type(request) is Request and not hasattr(request, '_query_params'):
+            source = parse(request.scope['query_string'])
+            if source is None:
+                source = request.query_params
+        else:
+            source = getattr(request, name)
         values, errors = {}, []
         for key, field, check, loc in bindings:
             raw = source.get(key)

@@ -139,6 +139,12 @@ serialization, including Pydantic's direct JSON output. Middleware and exception
 handlers still run. Direct `Response` objects pass through and Weft never caches
 endpoint results.
 
+For simple scalar query parameters, the adapter uses a Rust parser for plain
+ASCII input. Repeated keys use the last value, including a blank value.
+Queries with percent escapes, plus signs, non-ASCII bytes or list parameters
+use Starlette's parser. The ASGI server always passes through the original
+query bytes.
+
 For routes without a response model, Weft copies plain JSON lists and
 string-keyed dictionaries directly before rendering. FastAPI still handles
 values that need conversion, deeply nested data and keys beginning with
@@ -182,13 +188,24 @@ Run `python -m bench.fastapi_accelerate` with the test dependencies installed
 to compare raw ASGI and FastAPI with and without acceleration on three small
 HTTP routes. Add `--workload` to compare FastAPI with and without acceleration
 on query validation, nested dependencies and single- and 50-user model
-responses.
+responses. Use `--query` to compare the native parser with Starlette's
+parser while keeping the rest of the adapter enabled on both apps.
 
 Run `python -m bench.fastapi_mixed` to measure throughput, server CPU time per
 request and p99 latency across four routes on an included router with CORS
 middleware. One in four requests reads from a local in-memory SQLite database.
-The benchmark checks status codes, response bodies and CORS headers. Measure
-remote database and network calls separately in your own application.
+The benchmark checks status codes, response bodies and CORS headers. It
+requires a FastAPI version that stores handlers for included routes, such
+as 0.168.1.
+
+To measure PostgreSQL over TCP, install `asyncpg`, set `WEFT_BENCH_PG_DSN`
+to a test database and run `python -m bench.fastapi_mixed --postgres --pool-size 8`.
+Each pooled connection creates a temporary indexed table with 1,000 rows.
+Use a direct connection with permission to create temporary tables.
+The benchmark reports mean HTTP lookup latency alongside time spent
+acquiring a connection, fetching a row and returning the connection to the
+pool. Timings include event loop scheduling. Each metric is the median of
+three two-second samples after a one-second warmup.
 
 ### Large FastAPI and Starlette route tables
 

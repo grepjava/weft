@@ -735,3 +735,53 @@ def test_scalar_groups_with_aliased_and_repeated_values():
     accelerate(app)
     assert acceleration_report(app)['routes'][0]['status'] == 'accelerated'
     assert exercise() == expected
+
+
+def test_native_scalar_query_matches_starlette():
+    from itertools import product
+
+    from starlette.datastructures import QueryParams
+
+    from weft._weft import _simple_query
+
+    parts = (b'', b'q', b'q=', b'=v', b'q=1', b'q=2=3', b'x=a;b', b'x=\x00')
+    for fields in product(parts, repeat=3):
+        query = b'&'.join(fields)
+        assert _simple_query(query) == dict(QueryParams(query))
+    for query in (b'q=abc+def', b'q=%2B', b'%71=1', b'q=1&x=%', b'q=\xff', 'q=1', bytearray(b'q=1')):
+        assert _simple_query(query) is None
+    with pytest.raises(TypeError):
+        _simple_query()
+
+
+def test_encoded_query_and_multiple_dependencies_use_starlette_semantics():
+    app = FastAPI()
+
+    async def many(q: Annotated[list[str], Query()]):
+        return q
+
+    async def last(q: str):
+        return q
+
+    @app.get('/scalar')
+    async def scalar(q: str):
+        return q
+
+    @app.get('/both')
+    async def both(first: Annotated[str, Depends(last)], values: Annotated[list[str], Depends(many)], q: str):
+        return [first, values, q]
+
+    def exercise():
+        with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+            return [
+                client.get(path + '?' + query).content
+                for path in ('/scalar', '/both')
+                for query in ('q=1&q=2', 'q=1&q', 'q=a=b', 'q=first&%71=last', 'q=a+b%2B', 'q=%FF', 'x=1')
+            ]
+
+    expected = exercise()
+    assert expected[0] == b'"2"'
+    assert expected[7] == b'["2",["1","2"],"2"]'
+    accelerate(app)
+    assert all(r['status'] == 'accelerated' for r in acceleration_report(app)['routes'])
+    assert exercise() == expected

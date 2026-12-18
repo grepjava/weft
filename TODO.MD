@@ -22,8 +22,10 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
   classes, including nested routers.
 - [x] Measure throughput, CPU per request, p99 latency and errors with CORS,
   async dependencies and SQLite reads using `python -m bench.fastapi_mixed`.
-- [ ] Repeat the mixed workload against a networked database and compare
-  connection pool wait times with request processing time.
+- [x] Measure PostgreSQL over loopback TCP with 2, 8 and 16 connections.
+  Compare pool acquisition, fetch and release times with HTTP lookup latency
+  using `python -m bench.fastapi_mixed --postgres --pool-size 8`.
+- [ ] Repeat the PostgreSQL workload across hosts to measure network latency.
 
 ## Phase 2 — Validation and serialization
 
@@ -47,8 +49,8 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
 
 ## Phase 3 — Native acceleration
 
-- [ ] Profile the remaining Python work and prototype native code only for
-  measured bottlenecks. Keep framework-specific decisions in the adapter.
-- [ ] Compare the prototype with the Python adapter on identical workloads.
-  Require matching responses and verify raw ASGI and other frameworks retain
-  their performance without installing FastAPI.
+- [x] Profile query parsing and add a native parser for plain ASCII scalar
+  queries. Keep the decision to use it in the FastAPI adapter.
+- [x] Compare parsers with `python -m bench.fastapi_accelerate --query`.
+  Verify matching responses, including repeated keys and encoded values,
+  and check raw ASGI and Starlette throughput with FastAPI absent.
