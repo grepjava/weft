@@ -4,6 +4,7 @@ Run python -m bench.fastapi_accelerate with test dependencies installed.
 Add --workload for query parameters, dependencies and response models.
 Add --body for JSON POST requests with model validation.
 Use --query to isolate the native parser on two accelerated routes.
+Use --json to compare the previous and native JSON response encoders.
 Four load processes each keep 64 connections open, one request in flight per
 connection. Where possible, pin the server and load to separate CPUs.
 """
@@ -98,6 +99,46 @@ def query_targets():
     return [('Starlette parser', build(None)), ('Native parser', build(_fastapi._simple_query))]
 
 
+def json_workload():
+    from unittest.mock import patch
+
+    from fastapi import FastAPI
+    from starlette.responses import JSONResponse
+
+    from bench.apps.fastapi_app import _user, root
+    from weft.contrib import _fastapi
+
+    # Materialize the rows outside the timed region, as for a read from
+    # an in-memory store. Both handlers must serialize the result per request.
+    rows = [_user(i).model_dump() for i in range(1, 51)]
+
+    async def users():
+        return rows
+
+    async def filtered():
+        return {'items': [{'id': 1, '_sa_instance_state': 'hidden'}]}
+
+    cases = [
+        Case('GET /', b'{"hello":"world"}'),
+        Case('GET /users', JSONResponse(rows).body),
+        Case('GET /filtered', b'{"items":[{"id":1}]}'),
+    ]
+
+    def build(encoder):
+        api = FastAPI()
+        api.get('/')(root)
+        api.get('/users')(users)
+        api.get('/filtered')(filtered)
+        with patch.object(_fastapi, '_simple_json', encoder):
+            accelerate(api)
+        routes = acceleration_report(api)['routes']
+        if len(routes) != len(cases) or any(r['status'] != 'accelerated' for r in routes):
+            raise RuntimeError(f'JSON routes were not accelerated: {routes}')
+        return api
+
+    return [('Previous', build(None)), ('Native', build(_fastapi._simple_json))], cases
+
+
 def init_client(barrier, cases, headers):
     global ready, routes, extra_headers
     ready = barrier
@@ -173,7 +214,11 @@ def main():
     mode.add_argument('--workload', action='store_true', help='compare validation, dependency and model routes')
     mode.add_argument('--body', action='store_true', help='compare JSON body validation and model responses')
     mode.add_argument('--query', action='store_true', help='compare Starlette and native scalar query parsing')
+    mode.add_argument('--json', action='store_true', help='compare accelerated plain JSON response encoders')
     args = parser.parse_args()
+    if args.json:
+        compare(*json_workload())
+        return
     headers = 'Authorization: Bearer token\r\n'
     if args.query:
         compare(query_targets(), QUERY_CASES, headers)

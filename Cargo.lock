@@ -1147,6 +1147,7 @@ dependencies = [
  "h3-quinn",
  "http",
  "httparse",
+ "itoa",
  "libc",
  "memmap2",
  "mimalloc",

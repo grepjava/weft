@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'src/lib.rs'
+      - 'src/json.rs'
       - 'weft/_weft.pyi'
       - 'weft/contrib/**'
       - 'tests/test_fastapi_accelerate.py'

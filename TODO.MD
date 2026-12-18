@@ -61,3 +61,7 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
 - [x] Compare parsers with `python -m bench.fastapi_accelerate --query`.
   Verify matching responses, including repeated keys and encoded values,
   and check raw ASGI and Starlette throughput with FastAPI absent.
+- [x] Encode plain JSON responses in Rust without a Python tree copy.
+  Verify Starlette response bytes, SQLAlchemy key filtering and fallbacks.
+  Compare HTTP throughput with `python -m bench.fastapi_accelerate --json`
+  and mixed workload CPU and p99 with `python -m bench.fastapi_mixed --json`.

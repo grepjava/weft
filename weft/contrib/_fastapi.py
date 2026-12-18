@@ -15,7 +15,7 @@ from fastapi.utils import is_body_allowed_for_status_code
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from weft._weft import _simple_query
+from weft._weft import _simple_json, _simple_query
 
 
 # FastAPI captures these when registering the route. A later metadata edit
@@ -379,6 +379,7 @@ def _handler(route, original, response_class, app):
     status = route.status_code or 200
     field = route.response_field
     dump_json = field is not None and isinstance(route.response_class, DefaultPlaceholder)
+    encode = _simple_json if field is None and response_class is JSONResponse else None
     telemetry = getattr(routing, 'get_telemetry_data', None)
 
     async def handle(request):
@@ -421,10 +422,15 @@ def _handler(route, original, response_class, app):
         if isinstance(result, Response):
             return result
 
+        encoded = dump_json
         if field is None:
-            content = _plain_json(result)
-            if content is _ENCODE:
-                content = await routing.serialize_response(field=None, response_content=result)
+            # Let FastAPI filter private SQLAlchemy keys at any depth.
+            content = encode(result, b'_sa') if encode is not None else None
+            encoded = content is not None
+            if not encoded:
+                content = _plain_json(result)
+                if content is _ENCODE:
+                    content = await routing.serialize_response(field=None, response_content=result)
         else:
             # Keep FastAPI's response validation, filtering and Pydantic JSON bytes.
             content = await routing.serialize_response(
@@ -439,7 +445,7 @@ def _handler(route, original, response_class, app):
                 endpoint_ctx=_context(request, dep),
                 dump_json=dump_json,
             )
-        if dump_json:
+        if encoded:
             response = Response(content, status_code=status, media_type='application/json')
         else:
             response = response_class(content, status_code=status)

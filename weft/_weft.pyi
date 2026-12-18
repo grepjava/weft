@@ -4,6 +4,7 @@ __version__: str
 EVENT_READ: int
 EVENT_WRITE: int
 
+def _simple_json(value: object, excluded_prefix: bytes, /) -> bytes | None: ...
 def _simple_query(query: bytes, /) -> dict[str, str] | None: ...
 
 class Worker:

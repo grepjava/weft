@@ -13,6 +13,7 @@ mod h2c;
 mod h3c;
 mod http;
 mod interned;
+mod json;
 mod limit;
 mod metrics;
 mod ops;
@@ -867,7 +868,24 @@ method!(simple_query, |_module, args, nargs| {
     })?
 });
 
-static mut MODULE_METHODS: [PyMethodDef; 2] = [
+method!(simple_json, |_module, args, nargs| {
+    nargs_exact("_simple_json", nargs, 2)?;
+    let prefix = *args.add(1);
+    if PyBytes_CheckExact(prefix) == 0 {
+        return Err(py::type_error("expected a bytes key prefix"));
+    }
+    py::with_bytes(prefix, |prefix| json::encode(*args, prefix))?
+});
+
+static mut MODULE_METHODS: [PyMethodDef; 3] = [
+    PyMethodDef {
+        ml_name: c"_simple_json".as_ptr(),
+        ml_meth: PyMethodDefPointer {
+            PyCFunctionFast: simple_json,
+        },
+        ml_flags: METH_FASTCALL,
+        ml_doc: ptr::null(),
+    },
     PyMethodDef {
         ml_name: c"_simple_query".as_ptr(),
         ml_meth: PyMethodDefPointer {

@@ -935,3 +935,115 @@ def test_encoded_query_and_multiple_dependencies_use_starlette_semantics():
     accelerate(app)
     assert all(r['status'] == 'accelerated' for r in acceleration_report(app)['routes'])
     assert exercise() == expected
+
+
+def test_native_json_matches_starlette_bytes():
+    from weft._weft import _simple_json
+
+    escapes = ''.join(chr(i) for i in range(128)) + '雪🌲\u2028\u2029'
+    data = {
+        escapes: [escapes, '', None, True, False, {}, []],
+        'numbers': [-(2**63), -1, 0, 2**63 - 1, -0.0, 1.0, 1e-5, 1e20, 5e-324, 1.7976931348623157e308],
+        'nested': [{'name': 'a"b\\c', 'items': [1, 2, 3]}],
+    }
+    for value in [data, escapes, None, True, False, 0, -1.0, {}, [], *data.values()]:
+        assert _simple_json(value, b'_sa') == JSONResponse(value).body
+    assert _simple_json({'_sa': 1}, b'private') == b'{"_sa":1}'
+    assert _simple_json({'items': [{'private_state': 1}]}, b'private') is None
+
+
+def test_native_json_falls_back_without_converting_values():
+    from weft._weft import _simple_json
+
+    class CustomList(list):
+        def __iter__(self):
+            raise AssertionError('unexpected iteration')
+
+    class CustomKey(str):
+        pass
+
+    class CustomInt(int):
+        def __int__(self):
+            raise AssertionError('unexpected conversion')
+
+    cycle = []
+    cycle.append(cycle)
+    for value in [
+        cycle,
+        (1, 2),
+        CustomList(),
+        CustomInt(42),
+        {CustomKey('key'): 2},
+        {3: 4},
+        {'rows': [{'ok': 1, '_sa_state': 'hidden'}]},
+        'bad\ud800',
+        {'\udcff': 1},
+        2**63,
+        -(2**63) - 1,
+        float('inf'),
+        float('-inf'),
+        float('nan'),
+        object(),
+    ]:
+        assert _simple_json(value, b'_sa') is None
+
+    deep = 1
+    for _ in range(8):
+        deep = [deep]
+    assert _simple_json(deep, b'_sa') == JSONResponse(deep).body
+    assert _simple_json([deep], b'_sa') is None
+    assert _simple_json('a' * (2**20 - 2), b'_sa') == b'"' + b'a' * (2**20 - 2) + b'"'
+    assert _simple_json('\0' * 200_000, b'_sa') is None
+    with pytest.raises(TypeError):
+        _simple_json({}, '_sa')
+
+
+def test_native_json_used_only_for_plain_responses(monkeypatch):
+    from weft.contrib import _fastapi
+
+    app = FastAPI()
+    seen = []
+    native = _fastapi._simple_json
+
+    def track(value, prefix):
+        result = native(value, prefix)
+        seen.append(result)
+        return result
+
+    @app.get('/plain', response_class=JSONResponse, status_code=201)
+    async def plain():
+        return {'name': '雪', 'items': [True, 1.5, None]}
+
+    @app.get('/model', response_model=dict[str, int])
+    async def model():
+        return {'id': '42'}
+
+    @app.get('/direct')
+    async def direct():
+        return JSONResponse({'_sa': 'explicit'})
+
+    @app.get('/text', response_class=PlainTextResponse)
+    async def text():
+        return 'ok'
+
+    @app.get('/private')
+    async def private():
+        return {'nested': [{'_sa_secret': 1, 'visible': 2}]}
+
+    @app.get('/empty', status_code=204)
+    async def empty():
+        return None
+
+    def exercise():
+        with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+            responses = [client.get('/' + path) for path in ('plain', 'model', 'direct', 'text', 'private', 'empty')]
+        return [
+            (r.status_code, r.headers.get('content-type'), r.headers.get('content-length'), r.content)
+            for r in responses
+        ]
+
+    expected = exercise()
+    monkeypatch.setattr(_fastapi, '_simple_json', track)
+    accelerate(app)
+    assert exercise() == expected
+    assert seen == [b'{"name":"\xe9\x9b\xaa","items":[true,1.5,null]}', None, b'null']

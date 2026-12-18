@@ -5,6 +5,8 @@ middleware and four equally frequent routes on an included router. SQLite
 reads run on one executor thread by default. Use --postgres with asyncpg and
 WEFT_BENCH_PG_DSN to measure a pool of persistent PostgreSQL connections.
 Each connection uses a private temporary table with the same 1,000 rows.
+Use --json to keep acceleration enabled on both runs and vary only the
+plain JSON response encoder.
 """
 
 import argparse
@@ -18,6 +20,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing
 from importlib.util import find_spec
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, FastAPI
@@ -159,13 +162,18 @@ def client(port, seconds, cpu):
     return asyncio.run(asyncio.wait_for(run_load(port, seconds), timeout=seconds + 15))
 
 
-def benchmark(load, load_cpu, enabled, dsn, pool_size):
+def benchmark(load, load_cpu, enabled, dsn, pool_size, compare_json):
     timings = []
     app = build_app(dsn, pool_size, timings)
-    if enabled:
+    if compare_json and not enabled:
+        from weft.contrib import _fastapi
+
+        with patch.object(_fastapi, '_simple_json', None):
+            accelerate(app)
+    elif enabled:
         accelerate(app)
     routes = acceleration_report(app)['routes']
-    expected = 'accelerated' if enabled else 'eligible'
+    expected = 'accelerated' if enabled or compare_json else 'eligible'
     if len(routes) != len(CASES) or any(r['status'] != expected for r in routes):
         raise RuntimeError(f'This FastAPI version cannot accelerate all benchmark routes: {routes}')
     samples = []
@@ -187,6 +195,8 @@ def benchmark(load, load_cpu, enabled, dsn, pool_size):
             samples.append(sample)
     rate, cpu_us, p99_ms, lookup_ms, *db = map(statistics.median, zip(*samples[1:], strict=True))
     name = 'Accelerated' if enabled else 'FastAPI'
+    if compare_json:
+        name = 'Native JSON' if enabled else 'Previous JSON'
     print(f'{name} {rate:.0f} req/s, {cpu_us:.1f} us CPU/req, p99 {p99_ms:.2f} ms, 0 errors', flush=True)
     if db:
         acquire, query, release = db
@@ -201,6 +211,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--postgres', action='store_true', help='use WEFT_BENCH_PG_DSN instead of in-memory SQLite')
     parser.add_argument('--pool-size', type=int, help='number of PostgreSQL connections (default 8)')
+    parser.add_argument('--json', action='store_true', help='compare accelerated plain JSON response encoders')
     args = parser.parse_args()
     dsn = None
     if args.postgres:
@@ -223,7 +234,7 @@ def main():
         if len(cpus) >= 3:
             os.sched_setaffinity(0, {cpus[0]})
         for enabled in (False, True):
-            benchmark(load, load_cpu, enabled, dsn, args.pool_size or 8)
+            benchmark(load, load_cpu, enabled, dsn, args.pool_size or 8, args.json)
 
 
 if __name__ == '__main__':

@@ -152,10 +152,13 @@ with `Content-Type: application/json` or `application/json; charset=utf-8`.
 Other content types, empty bodies and requests subject to FastAPI body
 limits use the standard handler.
 
-For routes without a response model, Weft copies plain JSON lists and
-string-keyed dictionaries directly before rendering. FastAPI still handles
-values that need conversion, deeply nested data and keys beginning with
-`_sa` that may contain private SQLAlchemy state.
+For JSON routes without a response model, Weft can encode plain Python
+values directly to UTF-8 bytes in Rust. This covers strings, signed 64-bit
+integers, finite floats, booleans, `None`, lists and string-keyed dictionaries.
+The native encoder handles up to eight levels of containers and 1 MiB of
+output. Larger or unsupported values use the existing Python path. FastAPI
+still handles custom conversions and keys beginning with `_sa` that may
+contain private SQLAlchemy state.
 
 Use `acceleration_report(app)` before or after `accelerate(app)` to inspect
 FastAPI HTTP routes without replacing any handlers.
@@ -201,10 +204,13 @@ an order route with path parameters and nested dependencies. The benchmark
 checks the expected status code and response bytes on each request.
 Use `--query` to compare the native parser with Starlette's
 parser while keeping the rest of the adapter enabled on both apps.
+Use `--json` to compare accelerated handlers with and without native encoding
+on a small dictionary, a 50-user list and a response requiring key filtering.
 
 Run `python -m bench.fastapi_mixed` to measure throughput, server CPU time per
 request and p99 latency across four routes on an included router with CORS
 middleware. One in four requests reads from a local in-memory SQLite database.
+Add `--json` to isolate the encoder change with acceleration enabled on both runs.
 The benchmark checks status codes, response bodies and CORS headers. It
 requires a FastAPI version that stores handlers for included routes, such
 as 0.168.1.
