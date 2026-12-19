@@ -91,3 +91,7 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
 - [ ] Profile JSON body parsing and validation on indexed POST routes.
   Check malformed JSON, media types, body limits and validation error details
   before changing the request path.
+- [x] Prototype native GET matching, validation dispatch and endpoint calls
+  in [bench/native_get](bench/native_get/README.md). The three-route mean
+  improved 7.7% over accelerated, indexed FastAPI. Stop at the prototype
+  because this falls below the 50% threshold for expansion.
