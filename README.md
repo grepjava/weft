@@ -11,11 +11,29 @@ Python thread that runs your application**, with no second runtime thread, no
 queue between Rust and Python, and no handoff per request. The HTTP server and
 asyncio share one thread, one event loop, and one wakeup.
 
-```
+## Quick start
+
+If your ASGI application is named `app` in `app.py`, install Weft and run it
+without changing your application code.
+
+```sh
+python -m pip install weft-server
 weft app:app
+```
+
+For FastAPI, the [optional accelerator](#optional-fastapi-acceleration)
+can reduce request processing time on eligible async routes. In a local
+[three-route benchmark](#fastapi-throughput), it increased average throughput
+from 19,180 to 36,768 requests per second with one worker.
+
+To run multiple workers, choose a process or thread configuration.
+
+```
 weft app:app --workers 4
 weft app:app --workers 4 --worker-mode thread     # free-threaded Python (3.14t)
 ```
+
+You can also start Weft from Python with an existing application object.
 
 ```python
 import weft
@@ -84,6 +102,32 @@ contract. [RELEASE.md](https://github.com/grepjava/weft/blob/master/RELEASE.md) 
 
 ## Performance
 
+### FastAPI throughput
+
+With one Weft worker, `accelerate(app)` delivered **1.92× the average
+throughput** of standard FastAPI across these three small endpoints.
+Both FastAPI configurations used the default router.
+
+| Route | Raw ASGI (req/s) | FastAPI (req/s) | FastAPI with `accelerate` (req/s) |
+|---|---:|---:|---:|
+| `GET /` | 129,608 | 21,082 | 39,244 |
+| `GET /user/123` | 126,665 | 16,290 | 34,152 |
+| `POST /user` | 124,909 | 20,167 | 36,907 |
+| **Mean** | **127,061** | **19,180** | **36,768** |
+
+Run `python -m bench.fastapi_accelerate` from a source checkout with the
+test dependencies installed. This local run used CPython 3.15.3, FastAPI
+0.168.1 and 256 persistent HTTP/1.1 connections in a closed loop. Each
+route reports the median of three two-second samples after a one-second
+warmup. The mean weights all three routes equally.
+
+These handlers do very little application work. The POST has an empty
+body. Use `--body` to measure JSON validation or `--workload` to include
+dependencies and response models. Expect smaller gains when database
+queries or external services dominate request time.
+
+### Server comparisons
+
 the-benchmarker contract, 256 connections, 4 workers, `zrk` open-loop ramp,
 CPython 3.14.7. Median of three 15 s runs, every request 2xx.
 [How that was measured.](https://github.com/grepjava/weft/blob/master/BENCHMARKS.md)
@@ -115,7 +159,12 @@ the path parameter endpoint 26,800 against 20,100.
 
 ### Optional FastAPI acceleration
 
-Call `accelerate(app)` after registering routes and before serving. It returns
+The adapter ships with Weft 0.3.0 and requires
+stable FastAPI 0.141.x through 0.168.x for acceleration. Weft itself has
+no FastAPI dependency.
+
+Save this example as `app.py` and run `weft app:app`. Call
+`accelerate(app)` after registering all routes and before serving. It returns
 the same app and leaves the endpoint definitions and OpenAPI schema in place.
 
 ```python
@@ -130,6 +179,11 @@ async def get_user(id: int):
 
 accelerate(app)
 ```
+
+Visit [http://127.0.0.1:8000/user/123](http://127.0.0.1:8000/user/123)
+to get `{"id":123}`. Keep route definitions fixed after setup. For larger
+route tables, you can also [index routes](#fastapi-and-starlette-route-indexing)
+after calling `accelerate(app)`.
 
 Weft prepares a plan for eligible async endpoints and their nested async
 dependencies. It runs dependencies in order and respects `Depends(use_cache=...)`
@@ -196,9 +250,8 @@ authentication requirements and response classes in different places. Weft
 leaves the shared router unchanged. FastAPI versions that build these
 handlers per request keep their standard behavior.
 
-This opt-in adapter uses FastAPI internals and only activates on stable
-FastAPI 0.141.x through 0.168.x. Other versions continue serving normally.
-Weft itself has no FastAPI dependency.
+The adapter uses FastAPI internals. On unsupported versions,
+`accelerate(app)` leaves the application unchanged.
 
 Run `python -m bench.fastapi_accelerate` with the test dependencies installed
 to compare raw ASGI and FastAPI with and without acceleration on three small
@@ -282,13 +335,18 @@ Distribution name: `weft-server` (the PyPI name `weft` belongs to an unrelated
 project). Import package `weft`, CLI `weft`. CPython 3.10+; wheels for Linux,
 macOS and Windows. Tested on 3.14 and free-threaded 3.14t.
 
-From source:
+To build from a source checkout with Rust and uv installed, run these
+commands in the repository root.
 
 ```
 uv venv --python 3.14 .venv
 uv pip install maturin
-maturin develop --release
+uv run --no-sync maturin develop --release
 ```
+
+For the FastAPI example, install FastAPI in the same environment with
+`uv pip install "fastapi>=0.141,<0.169"` and run `.venv/bin/weft app:app`
+on Linux or macOS, or `.venv\Scripts\weft.exe app:app` on Windows.
 
 ## Scope
 

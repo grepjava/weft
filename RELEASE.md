@@ -19,6 +19,35 @@ Distribution name: `weft-server`. Import package `weft`, CLI `weft`.
 
 ---
 
+## 0.3.0 — 2026-12-19
+
+### Added
+
+- FastAPI applications can call `weft.contrib.fastapi.accelerate(app)`
+  after registering routes. Eligible async handlers reuse a request plan
+  for parameters, dependencies, JSON bodies and response models.
+  `acceleration_report(app)` shows which routes qualify and why others
+  were skipped.
+- The adapter supports stable FastAPI 0.141.x through 0.168.x. Unsupported
+  versions and ineligible routes keep their standard handlers. FastAPI
+  remains an optional dependency.
+- FastAPI and Starlette applications can call `index_routes(app)` to
+  speed up matching for static and parameterized routes while preserving
+  route order. When using both options, call `accelerate(app)` first.
+
+### Performance
+
+- Weft preallocates ASGI request scopes and reduces overhead in response
+  writes and socket readiness tracking.
+- Accelerated handlers can parse simple queries and encode plain JSON in
+  Rust. They can also reuse indexed route matches.
+- In a local single-worker benchmark with 256 persistent connections,
+  `accelerate(app)` raised mean throughput across three small endpoints
+  from 19,180 to 36,768 requests per second. Results depend on application
+  work and I/O. [Benchmark details](https://github.com/grepjava/weft/blob/v0.3.0/README.md#fastapi-throughput).
+
+---
+
 ## 0.2.0 — 2026-11-26
 
 ### Added
