@@ -360,6 +360,7 @@ def test_active_telemetry_uses_original_handler():
         return telemetry.get_telemetry_data().values
 
     accelerate(app)
+    index_routes(app)
     with serve_thread(app) as url:
         assert httpx.get(url + '/42').json() == {'item': 42}
 
@@ -1047,3 +1048,169 @@ def test_native_json_used_only_for_plain_responses(monkeypatch):
     accelerate(app)
     assert exercise() == expected
     assert seen == [b'{"name":"\xe9\x9b\xaa","items":[true,1.5,null]}', None, b'null']
+
+
+def test_indexed_scope_and_headers_are_request_local():
+    app = FastAPI()
+    calls = []
+
+    @app.get('/items/{item:int}', status_code=201)
+    async def get_item(item: int):
+        calls.append(item)
+        return {'item': item}
+
+    route = app.routes[-1]
+    pattern = route.path_regex
+    matches = []
+
+    class CountMatches:
+        def match(self, path):
+            matches.append(path)
+            return pattern.match(path)
+
+    route.path_regex = CountMatches()
+    accelerate(app)
+    index_routes(app)
+
+    async def exercise():
+        parent = {'tenant': 'acme', 'item': 'parent'}
+        for i in (1, 42):
+            path = f'/items/00{i}'
+            scope = {
+                'type': 'http',
+                'method': 'GET',
+                'path': path,
+                'headers': [],
+                'query_string': b'',
+                'path_params': parent,
+            }
+            messages = []
+
+            async def send(message, messages=messages):
+                messages.append(message)
+
+            await app(scope, None, send)
+            assert scope['endpoint'] is get_item and scope['route'] is route
+            assert scope['router'] is app.router
+            assert scope['path_params'] == {'tenant': 'acme', 'item': i}
+            assert parent['item'] == 'parent'
+            start, end = messages
+            expected = JSONResponse({'item': i}, status_code=201)
+            assert start == {'type': 'http.response.start', 'status': 201, 'headers': expected.raw_headers}
+            assert end == {'type': 'http.response.body', 'body': expected.body}
+            start['headers'].append((b'x-fresh', b'1'))
+
+    asyncio.run(exercise())
+    assert calls == [1, 42]
+    assert matches == ['/items/001', '/items/0042']
+
+
+def test_simple_dispatch_cleanup_and_exception_order():
+    app = FastAPI()
+    events = []
+    current = {}
+
+    async def cleanup():
+        events.append('cleanup')
+
+    async def background():
+        events.append('background')
+
+    class Custom(Response):
+        async def __call__(self, scope, receive, send):
+            events.append('response')
+            scope['fastapi_inner_astack'].push_async_callback(cleanup)
+            await super().__call__(scope, receive, send)
+
+    @app.get('/{mode}')
+    async def endpoint(mode: str):
+        current['fastapi_function_astack'].callback(events.append, 'function')
+        current['fastapi_inner_astack'].callback(events.append, 'request')
+        if mode == 'fail':
+            raise HTTPException(status_code=409)
+        return Custom('ok', background=BackgroundTask(background))
+
+    @app.exception_handler(409)
+    async def conflict(request, exc):
+        events.append('handler')
+        assert request.scope is current
+        return PlainTextResponse('conflict', status_code=409)
+
+    async def exercise():
+        for mode in ('ok', 'fail'):
+            events.clear()
+            current.clear()
+            current.update(type='http', method='GET', path='/' + mode, query_string=b'', headers=[])
+            messages = []
+
+            async def send(message, messages=messages):
+                messages.append(message)
+
+            await app(current, None, send)
+            if mode == 'fail':
+                assert events == ['function', 'request', 'handler']
+                assert messages[0]['status'] == 409
+            else:
+                assert events == ['function', 'response', 'background', 'cleanup', 'request']
+                assert messages[0]['status'] == 200
+
+    asyncio.run(exercise())
+    accelerate(app)
+    index_routes(app)
+    asyncio.run(exercise())
+
+
+def test_simple_dispatch_cannot_send_second_response_on_background_error():
+    app = FastAPI()
+
+    async def fail():
+        raise HTTPException(status_code=409)
+
+    @app.get('/')
+    async def endpoint():
+        return PlainTextResponse('done', background=BackgroundTask(fail))
+
+    accelerate(app)
+    index_routes(app)
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {'type': 'http', 'method': 'GET', 'path': '/', 'headers': [], 'query_string': b''}
+    with pytest.raises(RuntimeError, match='response already started'):
+        asyncio.run(app(scope, None, send))
+    assert len(messages) == 2
+    assert messages[1]['body'] == b'done'
+
+
+def test_indexed_dependency_override_can_register_cleanup():
+    app = FastAPI()
+    events = []
+
+    async def dependency():
+        raise AssertionError('expected the override')
+
+    async def override():
+        events.append('enter')
+        try:
+            yield 'allowed'
+        finally:
+            events.append('exit')
+
+    @app.get('/')
+    async def endpoint(value: Annotated[str, Depends(dependency)]):
+        events.append(value)
+        return {'value': value}
+
+    accelerate(app)
+    index_routes(app)
+    app.dependency_overrides[dependency] = override
+
+    async def send(message):
+        if message['type'] == 'http.response.body':
+            events.append(message['body'])
+
+    scope = {'type': 'http', 'method': 'GET', 'path': '/', 'headers': [], 'query_string': b''}
+    asyncio.run(app(scope, None, send))
+    assert events == ['enter', 'allowed', b'{"value":"allowed"}', 'exit']

@@ -246,11 +246,12 @@ class WebTransportRouter(_BaseRouter):
 class _RouteView:
     """Give the framework's own dispatcher a single candidate on a hit."""
 
-    __slots__ = ('router', 'routes')
+    __slots__ = ('prepare', 'router', 'routes')
 
-    def __init__(self, router, route):
+    def __init__(self, router, route, bind):
         self.router = router
         self.routes = (route,)
+        self.prepare = bind(route) if bind else None
 
     def __getattr__(self, name):
         return getattr(self.router, name)
@@ -304,11 +305,12 @@ def _dynamic_lookup(entries):
                 if literal and order > literal[0]:
                     break
                 route = view.routes[0]
-                # Probe only the regex. The framework runs converters once,
-                # and resolves partial matches (including 405s) itself.
-                if route.path_regex.match(path):
-                    return view if method in route.methods else None
-        return literal[1] if literal else None
+                # Keep the match, but leave conversion until the winning
+                # method is known. FastAPI and Starlette resolve partials.
+                match = route.path_regex.match(path)
+                if match:
+                    return (view, match) if method in route.methods else (None, None)
+        return (literal[1], None) if literal else (None, None)
 
     return lookup
 
@@ -324,12 +326,18 @@ def index_routes(app):
 
     router = app.router
     allowed = (Route,)
+    bind = None
     if type(router) is not Router:
+        from fastapi import FastAPI
         from fastapi.routing import APIRoute, APIRouter
 
         if type(router) is not APIRouter:
             raise TypeError('index_routes requires a standard FastAPI or Starlette router')
         allowed = (Route, APIRoute)
+        if isinstance(app, FastAPI) and _check_app(app, 'index_routes')[1]:
+            from ._fastapi import indexed_dispatch
+
+            bind = indexed_dispatch(router)
 
     original = router.middleware_stack
     if original != router.app:
@@ -342,7 +350,7 @@ def index_routes(app):
     for order, route in enumerate(routes):
         if type(route) not in allowed or not route.methods or 'matches' in vars(route):
             break
-        view = _RouteView(router, route)
+        view = _RouteView(router, route, bind)
         if route.param_convertors:
             dynamic.append((order, view, _route_segments(route)))
             continue
@@ -364,12 +372,17 @@ def index_routes(app):
                 methods = by_path.get(path)
                 literal = methods.get(method) if methods else None
                 if lookup and (not literal or literal[0] > first_dynamic):
-                    view = lookup(path, method, literal)
+                    view, match = lookup(path, method, literal)
                 else:
                     view = literal[1] if literal else None
+                    match = None
                 if view is not None:
                     scope.setdefault('router', router)
-                    await dispatch(view, scope, receive, send)
+                    route = view.routes[0]
+                    if view.prepare and view.prepare(route, scope, match):
+                        await route.handle(scope, receive, send)
+                    else:
+                        await dispatch(view, scope, receive, send)
                     return
         await original(scope, receive, send)
 

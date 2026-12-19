@@ -1,6 +1,7 @@
 """FastAPI handler specialization. Imported only for supported FastAPI versions."""
 
 import inspect
+from contextlib import AsyncExitStack
 from json import JSONDecodeError
 from types import UnionType
 from typing import Union, get_args, get_origin
@@ -14,6 +15,7 @@ from fastapi.params import Body
 from fastapi.utils import is_body_allowed_for_status_code
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.routing import Route
 
 from weft._weft import _simple_json, _simple_query
 
@@ -109,6 +111,8 @@ def _candidate(route, app):
     if response_class is not JSONResponse and response_class is not PlainTextResponse:
         return 'unsupported response class'
 
+    if _from_factory(route.app, _request_response):
+        return None
     # Only replace FastAPI's own request_response(get_request_handler(...)).
     if not _from_factory(route.app, routing.request_response):
         return 'body limit' if getattr(route, 'max_body_size', None) is not None else 'wrapped route handler'
@@ -132,7 +136,85 @@ def specialize(app):
         candidate = _candidate(route, app)
         if isinstance(candidate, tuple):
             original, response_class = candidate
-            route.app = routing.request_response(_handler(route, original, response_class, app))
+            handler = _handler(route, original, response_class, app)
+            # Overrides can introduce yield dependencies at request time.
+            # Keep FastAPI's full lifecycle for those routes and body readers.
+            full = route.dependant.dependencies or route.body_field is not None
+            wrap = routing.request_response if full else _request_response
+            route.app = wrap(handler)
+
+
+def indexed_dispatch(router):
+    """Bind the shortcut only for routes using our simple request lifecycle."""
+    base_matches = Route.matches
+    api_matches = routing.APIRoute.matches
+    if (
+        getattr(router, 'form_limits', None)
+        or getattr(base_matches, '__module__', None) != 'starlette.routing'
+        or getattr(api_matches, '__module__', None) != 'fastapi.routing'
+        or hasattr(base_matches, '__wrapped__')
+        or hasattr(api_matches, '__wrapped__')
+    ):
+        return None
+
+    def prepare(route, scope, match):
+        # Let FastAPI apply included-route context and report route selection
+        # to telemetry. Respect instrumentation installed after indexing.
+        if (
+            'fastapi' in scope
+            or 'fastapi.telemetry' in scope
+            or Route.matches is not base_matches
+            or routing.APIRoute.matches is not api_matches
+        ):
+            return False
+        # Match Route.matches and APIRoute.matches without a second regex
+        # search. Never mutate a mounted parent application's parameters.
+        params = dict(scope['path_params']) if 'path_params' in scope else {}
+        if match is not None:
+            for key, raw in match.groupdict().items():
+                params[key] = route.param_convertors[key].convert(raw)
+        scope['endpoint'] = route.endpoint
+        scope['path_params'] = params
+        scope['route'] = route
+        return True
+
+    def bind(route):
+        if type(route) is routing.APIRoute and _from_factory(route.app, _request_response):
+            return prepare
+        return None
+
+    return bind
+
+
+class _RouteStack(AsyncExitStack):
+    """Avoid exception-context bookkeeping when no cleanup was registered."""
+
+    async def __aexit__(self, typ, value, traceback):
+        if self._exit_callbacks:
+            return await super().__aexit__(typ, value, traceback)
+        return False
+
+
+def _request_response(handler):
+    # Keep both FastAPI cleanup scopes, including for custom responses.
+    # Starlette handles exceptions on the same request and tracks whether
+    # sending the response has already started.
+    async def dispatch(scope, receive, send):
+        request = Request(scope, receive, send)
+
+        async def respond(scope, receive, send):
+            completed = False
+            async with _RouteStack() as scope['fastapi_inner_astack']:
+                async with _RouteStack() as scope['fastapi_function_astack']:
+                    response = await handler(request)
+                await response(scope, receive, send)
+                completed = True
+            if not completed:
+                raise routing.FastAPIError('Response not awaited. A dependency suppressed an exception.')
+
+        await routing.wrap_app_handling_exceptions(respond, request)(scope, receive, send)
+
+    return dispatch
 
 
 def describe_routes(app):
@@ -365,6 +447,19 @@ def _plain_json(value, depth=0):
     return _ENCODE
 
 
+class _JSONBytesResponse(Response):
+    """Starlette response with known media type and an already encoded body."""
+
+    media_type = 'application/json'
+    background = None
+
+    def __init__(self, body, status):
+        self.status_code = status
+        self.body = body
+        # Middleware can mutate the list. Only the immutable pair is shared.
+        self.raw_headers = [(b'content-length', str(len(body)).encode()), (b'content-type', b'application/json')]
+
+
 def _handler(route, original, response_class, app):
     dep = route.dependant
     endpoint = dep.call
@@ -377,6 +472,7 @@ def _handler(route, original, response_class, app):
     params = None if solve else _parameters(dep)
     body_fields = dep.body_params if route.body_field is not None else None
     status = route.status_code or 200
+    allow_body = is_body_allowed_for_status_code(status)
     field = route.response_field
     dump_json = field is not None and isinstance(route.response_class, DefaultPlaceholder)
     encode = _simple_json if field is None and response_class is JSONResponse else None
@@ -446,10 +542,12 @@ def _handler(route, original, response_class, app):
                 dump_json=dump_json,
             )
         if encoded:
+            if allow_body and type(content) is bytes:
+                return _JSONBytesResponse(content, status)
             response = Response(content, status_code=status, media_type='application/json')
         else:
             response = response_class(content, status_code=status)
-        if not is_body_allowed_for_status_code(status):
+        if not allow_body:
             response.body = b''
         return response
 

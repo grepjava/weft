@@ -139,6 +139,11 @@ serialization, including Pydantic's direct JSON output. Middleware and exception
 handlers still run. Direct `Response` objects pass through and Weft never caches
 endpoint results.
 
+For endpoints without dependencies or request bodies, the adapter keeps both
+FastAPI cleanup stacks and skips unwinding empty stacks. Registered callbacks
+still run in their usual order. For already encoded JSON, Weft builds fresh
+response headers from the byte length and media type.
+
 For simple scalar query parameters, the adapter uses a Rust parser for plain
 ASCII input. Repeated keys use the last value, including a blank value.
 Queries with percent escapes, plus signs, non-ASCII bytes or list parameters
@@ -206,6 +211,8 @@ Use `--query` to compare the native parser with Starlette's
 parser while keeping the rest of the adapter enabled on both apps.
 Use `--json` to compare accelerated handlers with and without native encoding
 on a small dictionary, a 50-user list and a response requiring key filtering.
+Use `--dispatch` to measure the effect of adding `index_routes` to an
+accelerated app on the three small HTTP routes and a JSON endpoint.
 
 Run `python -m bench.fastapi_mixed` to measure throughput, server CPU time per
 request and p99 latency across four routes on an included router with CORS
@@ -224,15 +231,17 @@ acquiring a connection, fetching a row and returning the connection to the
 pool. Timings include event loop scheduling. Each metric is the median of
 three two-second samples after a one-second warmup.
 
-### Large FastAPI and Starlette route tables
+### FastAPI and Starlette route indexing
 
-For apps with many literal or parameterized paths, call `index_routes` once
-after registering routes and before starting the server. It works independently
-of `accelerate` and the two can be used together.
+Call `index_routes` once after registering routes and before starting the
+server. Starlette and FastAPI can use it independently. For accelerated
+FastAPI apps, call `accelerate` first so the index can reuse a successful
+match on simple routes, even in small apps.
 
 ```python
-from weft.contrib.fastapi import index_routes
+from weft.contrib.fastapi import accelerate, index_routes
 
+accelerate(app)  # Optional, FastAPI only
 index_routes(app)
 ```
 
@@ -240,8 +249,9 @@ Literal paths use a dictionary lookup. For parameterized routes, the index
 chooses a fixed segment that rules out as many other routes as possible.
 For example, `/orgs/{org}/orders/{id}` can use `orders` to distinguish it
 from `/orgs/{org}/users/{id}`. Candidates are checked in registration order.
-The framework still converts path parameters, runs dependencies and validates
-responses. A wildcard registered before a literal path retains precedence.
+The index uses the route's converters and preserves parent path parameters.
+FastAPI still runs dependencies and validates responses. A wildcard registered
+before a literal path retains precedence.
 
 Use a standard router without router-level middleware and keep routes, order
 and methods fixed after indexing. A mount, included router object or custom

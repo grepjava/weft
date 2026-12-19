@@ -5,6 +5,7 @@ Add --workload for query parameters, dependencies and response models.
 Add --body for JSON POST requests with model validation.
 Use --query to isolate the native parser on two accelerated routes.
 Use --json to compare the previous and native JSON response encoders.
+Use --dispatch to compare accelerated handlers with and without route indexing.
 Four load processes each keep 64 connections open, one request in flight per
 connection. Where possible, pin the server and load to separate CPUs.
 """
@@ -21,7 +22,7 @@ from urllib.parse import urlsplit
 from bench.apps.tb_asgi import app as raw
 from bench.apps.tb_fastapi import app
 from tests.conftest import serve_thread
-from weft.contrib.fastapi import accelerate, acceleration_report
+from weft.contrib.fastapi import accelerate, acceleration_report, index_routes
 
 
 class Case(NamedTuple):
@@ -97,6 +98,25 @@ def query_targets():
             return accelerate(api)
 
     return [('Starlette parser', build(None)), ('Native parser', build(_fastapi._simple_query))]
+
+
+def dispatch_targets():
+    from fastapi import FastAPI
+
+    from bench.apps.fastapi_app import root
+    from bench.apps.tb_fastapi import create_user, get_user, index
+
+    api = FastAPI()
+    api.get('/')(index)
+    api.get('/user/{id}')(get_user)
+    api.post('/user')(create_user)
+    api.get('/json')(root)
+    accelerate(api)
+    routes = acceleration_report(api)['routes']
+    if len(routes) != 4 or any(r['status'] != 'accelerated' for r in routes):
+        raise RuntimeError(f'Dispatch routes were not accelerated: {routes}')
+    yield 'Accelerated', api
+    yield 'Accelerated + index', index_routes(api)
 
 
 def json_workload():
@@ -215,9 +235,13 @@ def main():
     mode.add_argument('--body', action='store_true', help='compare JSON body validation and model responses')
     mode.add_argument('--query', action='store_true', help='compare Starlette and native scalar query parsing')
     mode.add_argument('--json', action='store_true', help='compare accelerated plain JSON response encoders')
+    mode.add_argument('--dispatch', action='store_true', help='compare accelerated and indexed dispatch')
     args = parser.parse_args()
     if args.json:
         compare(*json_workload())
+        return
+    if args.dispatch:
+        compare(dispatch_targets(), [*ROUTES, Case('GET /json', b'{"hello":"world"}')])
         return
     headers = 'Authorization: Bearer token\r\n'
     if args.query:

@@ -53,6 +53,10 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
 - [x] Index parameterized routes in FastAPI and Starlette. Test route order,
   converters, method mismatches, redirects and mounts. Compare early and late
   hits with `python -m bench.route_index 1000 --dynamic --accelerate`.
+- [x] Reuse the indexed match on simple accelerated routes, skip empty
+  cleanup work and build headers directly for encoded JSON. Check cleanup
+  order, dependency overrides, telemetry and background errors. Compare
+  indexed dispatch with `python -m bench.fastapi_accelerate --dispatch`.
 
 ## Phase 3 — Native acceleration
 
