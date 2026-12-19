@@ -69,3 +69,25 @@ Keep the standard FastAPI handler whenever the adapter cannot preserve behavior.
   Verify Starlette response bytes, SQLAlchemy key filtering and fallbacks.
   Compare HTTP throughput with `python -m bench.fastapi_accelerate --json`
   and mixed workload CPU and p99 with `python -m bench.fastapi_mixed --json`.
+- [x] Preallocate ASGI scope fields and check request isolation across
+  HTTP versions, query strings and header changes.
+- [x] Benchmark scope preallocation, request header pair reuse and direct
+  response list iteration separately against `c599e34`. Keep scope
+  preallocation. The two header changes helped header-heavy requests in
+  combination but gave inconsistent results on the three FastAPI routes.
+- [x] Report server CPU time per request alongside throughput in
+  `python -m bench.fastapi_accelerate` and `python -m bench.asgi_headers`.
+- [x] Profile accelerated FastAPI routing, middleware and request setup
+  separately. On the three small routes with FastAPI 0.168.1, in-memory
+  routing cost 4.3–5.5 µs per request or 1.7–2.8 µs with indexing. Middleware
+  cost about 3.7 µs and route request setup and cleanup about 2.7 µs.
+- [x] Reuse indexed matches for accelerated JSON body and dependency
+  handlers while keeping FastAPI's cleanup stacks. Compare with
+  `python -m bench.fastapi_accelerate --dispatch --body` and
+  `python -m bench.fastapi_accelerate --dispatch --workload`.
+- [x] Measure FastAPI 0.168.1 telemetry provider checks. With no providers
+  configured, explicitly disabling tracing, metrics and logs saved about
+  3 µs per indexed request in memory. Keep application settings untouched.
+- [ ] Profile JSON body parsing and validation on indexed POST routes.
+  Check malformed JSON, media types, body limits and validation error details
+  before changing the request path.

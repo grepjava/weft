@@ -213,6 +213,7 @@ Use `--json` to compare accelerated handlers with and without native encoding
 on a small dictionary, a 50-user list and a response requiring key filtering.
 Use `--dispatch` to measure the effect of adding `index_routes` to an
 accelerated app on the three small HTTP routes and a JSON endpoint.
+Combine it with `--body` or `--workload` to measure indexing on those workloads.
 
 Run `python -m bench.fastapi_mixed` to measure throughput, server CPU time per
 request and p99 latency across four routes on an included router with CORS
@@ -236,7 +237,8 @@ three two-second samples after a one-second warmup.
 Call `index_routes` once after registering routes and before starting the
 server. Starlette and FastAPI can use it independently. For accelerated
 FastAPI apps, call `accelerate` first so the index can reuse a successful
-match on simple routes, even in small apps.
+match, including on routes with async dependencies and JSON bodies. These
+routes still use FastAPI's request and dependency cleanup stacks.
 
 ```python
 from weft.contrib.fastapi import accelerate, index_routes
@@ -254,7 +256,8 @@ FastAPI still runs dependencies and validates responses. A wildcard registered
 before a literal path retains precedence.
 
 Use a standard router without router-level middleware and keep routes, order
-and methods fixed after indexing. A mount, included router object or custom
+and methods fixed after indexing. If an app-wide body limit wraps the router,
+use `accelerate` alone. A mount, included router object or custom
 matcher ends the indexed prefix. Misses, ambiguous methods and non-HTTP
 requests use the standard dispatcher. Small tables, early matches and routes
 with few distinguishing segments can see a small slowdown.

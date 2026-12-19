@@ -212,7 +212,8 @@ def test_skip_complex_and_custom_routes():
         assert client.get('/wrapped').status_code == 401
 
 
-def test_json_body_validation_and_dependency_order(monkeypatch):
+@pytest.mark.parametrize('indexed', [False, True])
+def test_json_body_validation_and_dependency_order(monkeypatch, indexed):
     app = FastAPI()
     seen = []
 
@@ -260,6 +261,8 @@ def test_json_body_validation_and_dependency_order(monkeypatch):
     expected = exercise()
     assert [status for status, _ in expected[0]] == [201, 422, 403, 422, 422, 422, 400]
     accelerate(app)
+    if indexed:
+        index_routes(app)
     assert acceleration_report(app)['routes'][0]['status'] == 'accelerated'
 
     standard = fastapi.routing.solve_dependencies
@@ -342,6 +345,12 @@ def test_json_body_app_limit():
         return value
 
     accelerate(app)
+    # Some versions enforce the app limit by wrapping the router itself.
+    if app.router.middleware_stack != app.router.app:
+        with pytest.raises(ValueError, match='unwrapped router'):
+            index_routes(app)
+    else:
+        index_routes(app)
     with serve_thread(app) as url:
         assert httpx.post(url + '/', json={}).json() == {}
         headers = {'content-type': 'application/json'}
@@ -375,6 +384,7 @@ def test_route_body_limit():
 
     original = app.routes[-1].app
     accelerate(app)
+    index_routes(app)
     assert app.routes[-1].app is original
     with serve_thread(app) as url:
         assert httpx.post(url + '/', content=b'xx').status_code == 413
@@ -1050,6 +1060,17 @@ def test_native_json_used_only_for_plain_responses(monkeypatch):
     assert seen == [b'{"name":"\xe9\x9b\xaa","items":[true,1.5,null]}', None, b'null']
 
 
+def _track_matches(route, matches):
+    pattern = route.path_regex
+
+    class CountMatches:
+        def match(self, path):
+            matches.append(path)
+            return pattern.match(path)
+
+    route.path_regex = CountMatches()
+
+
 def test_indexed_scope_and_headers_are_request_local():
     app = FastAPI()
     calls = []
@@ -1060,15 +1081,8 @@ def test_indexed_scope_and_headers_are_request_local():
         return {'item': item}
 
     route = app.routes[-1]
-    pattern = route.path_regex
     matches = []
-
-    class CountMatches:
-        def match(self, path):
-            matches.append(path)
-            return pattern.match(path)
-
-    route.path_regex = CountMatches()
+    _track_matches(route, matches)
     accelerate(app)
     index_routes(app)
 
@@ -1182,6 +1196,32 @@ def test_simple_dispatch_cannot_send_second_response_on_background_error():
         asyncio.run(app(scope, None, send))
     assert len(messages) == 2
     assert messages[1]['body'] == b'done'
+
+
+def test_indexed_body_and_dependency_routes_reuse_match():
+    app = FastAPI()
+    matches = []
+
+    async def tenant(tenant_id: int):
+        return tenant_id
+
+    @app.get('/tenants/{tenant_id}')
+    async def read(value: Annotated[int, Depends(tenant)]):
+        return value
+
+    @app.post('/items/{item_id}')
+    async def write(item_id: int, data: dict):
+        return [item_id, data]
+
+    for route in app.routes[-2:]:
+        _track_matches(route, matches)
+    accelerate(app)
+    index_routes(app)
+    with serve_thread(app) as url, httpx.Client(base_url=url) as client:
+        assert client.get('/tenants/007').json() == 7
+        assert client.post('/items/02', json={'x': 3}).json() == [2, {'x': 3}]
+        assert client.get('/tenants/bad').status_code == 422
+    assert matches == ['/tenants/007', '/items/02', '/tenants/bad']
 
 
 def test_indexed_dependency_override_can_register_cleanup():

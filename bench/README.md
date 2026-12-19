@@ -16,8 +16,7 @@ and `bench/report.py` renders Markdown summaries.
 
 Apps: `bench/apps/fastapi_app.py` (FastAPI 0.141.1 / Starlette 1.6.0 /
 pydantic 2.13.5) and `bench/apps/fastapi_mw.py` (the same app behind
-BaseHTTPMiddleware + CORSMiddleware, `--app fastapi-mw`). Weft is tuned for
-FastAPI, so every benchmark is FastAPI-based; the `fastapi` scenario set
+BaseHTTPMiddleware + CORSMiddleware, `--app fastapi-mw`). The `fastapi` scenario set
 covers the typical request shapes (path params, response models, list
 responses of 5/20 KB, dependencies, sync endpoints, JSON bodies).
 
@@ -79,6 +78,44 @@ request. `--retained-wait S` sleeps `S` seconds after each run and records
 * Back-to-back runs with thousands of short-lived connections exhaust the
   client's ephemeral ports on Windows (error 10048); space such runs by
   2 minutes.
+
+## ASGI and FastAPI CPU cost
+
+Run these commands from the repository root with the test dependencies and
+a release build installed.
+
+```
+python -m bench.fastapi_accelerate
+python -m bench.asgi_headers
+```
+
+The first command compares raw ASGI, FastAPI and accelerated FastAPI on
+`GET /`, `GET /user/123` and `POST /user`. The second varies the number of
+HTTP/1.1 request headers (2 or 14) and application response headers (1 or 12).
+Its two-byte response reports the number of headers received. Each request
+uses the same header values, including two fields with the same name.
+
+Both commands use one worker and four local client processes with 64
+persistent connections each. They check status, content length and body.
+After one second of warmup per route, the driver reports median throughput
+over three two-second samples and mean server process CPU time per request.
+The CPU calculation includes requests that finished just after a sample
+ended. Throughput counts only responses completed by the deadline.
+
+When comparing releases, use the same benchmark code for both builds.
+Alternate the order of the builds and use the same `PYTHONHASHSEED` within
+each pair of runs to reduce variation from Python dictionary lookups.
+
+To compare accelerated handlers with and without route indexing, run
+`python -m bench.fastapi_accelerate --dispatch`. Add `--body` for JSON
+POSTs or `--workload` for query validation, dependencies and response models.
+
+Keep telemetry settings the same across builds. In a separate local test
+with FastAPI 0.168.1 and no configured OpenTelemetry providers, creating
+the benchmark app with `FastAPI(telemetry={'tracing': False, 'metrics': False, 'logs': False})`
+saved about 3 µs of CPU per request in memory on the three indexed routes.
+This disables FastAPI's native tracing, metrics and logs. Weft leaves these
+settings under application control.
 
 ## Idle application sockets
 

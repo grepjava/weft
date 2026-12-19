@@ -5,9 +5,10 @@ Add --workload for query parameters, dependencies and response models.
 Add --body for JSON POST requests with model validation.
 Use --query to isolate the native parser on two accelerated routes.
 Use --json to compare the previous and native JSON response encoders.
-Use --dispatch to compare accelerated handlers with and without route indexing.
+Use --dispatch alone or with --body or --workload to compare route indexing.
 Four load processes each keep 64 connections open, one request in flight per
-connection. Where possible, pin the server and load to separate CPUs.
+connection. Report median throughput and mean server CPU time per request.
+Where possible, pin the server and load to separate CPUs.
 """
 
 import argparse
@@ -15,12 +16,12 @@ import asyncio
 import multiprocessing
 import os
 import statistics
+import threading
 import time
 from typing import Annotated, NamedTuple
 from urllib.parse import urlsplit
 
 from bench.apps.tb_asgi import app as raw
-from bench.apps.tb_fastapi import app
 from tests.conftest import serve_thread
 from weft.contrib.fastapi import accelerate, acceleration_report, index_routes
 
@@ -35,6 +36,7 @@ class Case(NamedTuple):
 ROUTES = [Case('GET /', b''), Case('GET /user/123', b'123'), Case('POST /user', b'')]
 CLIENTS = 4
 SECONDS = 2
+SAMPLES = 3
 
 
 QUERY_CASES = [
@@ -100,7 +102,7 @@ def query_targets():
     return [('Starlette parser', build(None)), ('Native parser', build(_fastapi._simple_query))]
 
 
-def dispatch_targets():
+def dispatch_workload():
     from fastapi import FastAPI
 
     from bench.apps.fastapi_app import root
@@ -111,12 +113,7 @@ def dispatch_targets():
     api.get('/user/{id}')(get_user)
     api.post('/user')(create_user)
     api.get('/json')(root)
-    accelerate(api)
-    routes = acceleration_report(api)['routes']
-    if len(routes) != 4 or any(r['status'] != 'accelerated' for r in routes):
-        raise RuntimeError(f'Dispatch routes were not accelerated: {routes}')
-    yield 'Accelerated', api
-    yield 'Accelerated + index', index_routes(api)
+    return api, [*ROUTES, Case('GET /json', b'{"hello":"world"}')]
 
 
 def json_workload():
@@ -179,11 +176,14 @@ async def load(port):
             prefix = f'HTTP/1.1 {status} '.encode()
             length = b'\r\ncontent-length: ' + str(len(body)).encode() + b'\r\n'
             samples = []
-            for seconds in (1, SECONDS, SECONDS, SECONDS):
+            for sample in range(SAMPLES + 1):
                 ready.wait(timeout=30)
-                end = time.monotonic() + seconds
+                end = time.monotonic() + (SECONDS if sample else 1)
                 tasks = [drive(reader, writer, request, prefix, body, length, end) for reader, writer in sockets]
-                samples.append(sum(await asyncio.gather(*tasks)))
+                results = await asyncio.gather(*tasks)
+                completed, total = zip(*results, strict=True)
+                samples.append((sum(completed), sum(total)))
+            ready.wait(timeout=30)
             counts.append(samples[1:])  # discard warmup
     finally:
         for _, writer in sockets:
@@ -192,7 +192,7 @@ async def load(port):
 
 
 async def drive(reader, writer, request, prefix, body, length, end):
-    count = 0
+    count = total = 0
     while time.monotonic() < end:
         writer.write(request)
         head = await reader.readuntil(b'\r\n\r\n')
@@ -200,14 +200,36 @@ async def drive(reader, writer, request, prefix, body, length, end):
             raise RuntimeError(head)
         if await reader.readexactly(len(body)) != body:
             raise RuntimeError('unexpected response body')
+        total += 1
         count += time.monotonic() < end
-    return count
+    return count, total
 
 
 def client(port, cpu):
-    if cpu is not None:
-        os.sched_setaffinity(0, {cpu})
-    return asyncio.run(asyncio.wait_for(load(port), timeout=90))
+    try:
+        if cpu is not None:
+            os.sched_setaffinity(0, {cpu})
+        return asyncio.run(asyncio.wait_for(load(port), timeout=90))
+    except BaseException:
+        ready.abort()
+        raise
+
+
+def measure(pool, barrier, port, pins, cases):
+    pending = pool.starmap_async(client, [(port, cpu) for cpu in pins])
+    cpu_times = []
+    try:
+        for _ in cases:
+            barrier.wait(timeout=30)  # warmup
+            barrier.wait(timeout=30)  # first timed sample
+            start = time.process_time()
+            for _ in range(SAMPLES):
+                barrier.wait(timeout=30)
+            cpu_times.append(time.process_time() - start)
+    except threading.BrokenBarrierError:
+        pending.get(timeout=30)  # surface client failures
+        raise
+    return pending.get(timeout=30), cpu_times
 
 
 def compare(targets, cases, headers=''):
@@ -215,17 +237,22 @@ def compare(targets, cases, headers=''):
     cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else []
     pins = [None] * CLIENTS
     ctx = multiprocessing.get_context('spawn')
-    with ctx.Pool(CLIENTS, initializer=init_client, initargs=(ctx.Barrier(CLIENTS), cases, headers)) as pool:
+    barrier = ctx.Barrier(CLIENTS + 1)
+    with ctx.Pool(CLIENTS, initializer=init_client, initargs=(barrier, cases, headers)) as pool:
         if len(cpus) >= 2 * CLIENTS + 1:
             os.sched_setaffinity(0, {cpus[0]})
             pins = cpus[2 : 2 * CLIENTS + 1 : 2]
         for name, target in targets:
             with serve_thread(target) as url:
                 port = urlsplit(url).port
-                results = pool.starmap(client, [(port, cpu) for cpu in pins])
-            for case, counts in zip(cases, zip(*results, strict=True), strict=True):
-                rates = [sum(sample) / SECONDS for sample in zip(*counts, strict=True)]
-                print(name, case.route, round(statistics.median(rates)), 'req/s', flush=True)
+                results, cpu_times = measure(pool, barrier, port, pins, cases)
+            for case, counts, cpu in zip(cases, zip(*results, strict=True), cpu_times, strict=True):
+                rates = [sum(n for n, _ in sample) / SECONDS for sample in zip(*counts, strict=True)]
+                # The server also processed the last in-flight responses that
+                # clients drained just after the throughput deadline.
+                total = sum(n for client_counts in counts for _, n in client_counts)
+                rate = round(statistics.median(rates))
+                print(f'{name} {case.route} {rate} req/s, {cpu * 1e6 / total:.2f} us CPU/req', flush=True)
 
 
 def main():
@@ -235,13 +262,14 @@ def main():
     mode.add_argument('--body', action='store_true', help='compare JSON body validation and model responses')
     mode.add_argument('--query', action='store_true', help='compare Starlette and native scalar query parsing')
     mode.add_argument('--json', action='store_true', help='compare accelerated plain JSON response encoders')
-    mode.add_argument('--dispatch', action='store_true', help='compare accelerated and indexed dispatch')
+    parser.add_argument(
+        '--dispatch', action='store_true', help='compare route indexing alone or with --body or --workload'
+    )
     args = parser.parse_args()
+    if args.dispatch and (args.query or args.json):
+        parser.error('--dispatch cannot be combined with --query or --json')
     if args.json:
         compare(*json_workload())
-        return
-    if args.dispatch:
-        compare(dispatch_targets(), [*ROUTES, Case('GET /json', b'{"hello":"world"}')])
         return
     headers = 'Authorization: Bearer token\r\n'
     if args.query:
@@ -249,19 +277,27 @@ def main():
         return
     if args.workload or args.body:
         api, cases = body_workload() if args.body else workload()
+    elif args.dispatch:
+        api, cases = dispatch_workload()
+        headers = ''
     else:
+        from bench.apps.tb_fastapi import app
+
         api, cases, headers = app, ROUTES, ''
 
     def targets():
-        if not (args.workload or args.body):
-            yield 'Raw ASGI', raw
-        yield 'FastAPI', api
+        if not args.dispatch:
+            if not (args.workload or args.body):
+                yield 'Raw ASGI', raw
+            yield 'FastAPI', api
         accelerate(api)
-        if args.body:
+        if args.body or (args.dispatch and not args.workload):
             rows = acceleration_report(api)['routes']
             if len(rows) != len(cases) or any(row['status'] != 'accelerated' for row in rows):
-                raise RuntimeError(f'JSON routes were not accelerated: {rows}')
+                raise RuntimeError(f'Routes were not accelerated: {rows}')
         yield 'Accelerated', api
+        if args.dispatch:
+            yield 'Accelerated + index', index_routes(api)
 
     compare(targets(), cases, headers)
 

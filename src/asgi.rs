@@ -688,16 +688,16 @@ unsafe fn start(
             let st = conn.st.borrow();
             (st.h2, st.h3)
         };
-        let ver = if is_h3 {
-            i.v3
-        } else if is_h2 {
-            i.v2
-        } else if http11 {
-            i.v1_1
-        } else {
-            i.v1_0
-        };
-        py::dict_set(d, i.http_version, PyRef::borrow(ver))?;
+        if is_h3 || is_h2 || !http11 {
+            let ver = if is_h3 {
+                i.v3
+            } else if is_h2 {
+                i.v2
+            } else {
+                i.v1_0
+            };
+            py::dict_set(d, i.http_version, PyRef::borrow(ver))?;
+        }
         // Only HTTP/3 can carry WebTransport; HTTP/1 and HTTP/2 keep the
         // default extensions from scope_proto.
         if is_h3 && let Some(ext) = &ctx.h3_extensions {
@@ -757,15 +757,9 @@ pub unsafe fn fill_request(
         }
         py::dict_set(d, i.path, decode_path(raw_path)?)?;
         py::dict_set(d, i.raw_path, py::bytes(raw_path)?)?;
-        py::dict_set(
-            d,
-            i.query_string,
-            if query.is_empty() {
-                PyRef::borrow(empty_bytes())
-            } else {
-                py::bytes(query)?
-            },
-        )?;
+        if !query.is_empty() {
+            py::dict_set(d, i.query_string, py::bytes(query)?)?;
+        }
 
         let shown = |h: &&httparse::Header<'_>| {
             scope_header(h.name.as_bytes()) && !meta.hides(h.name.as_bytes())

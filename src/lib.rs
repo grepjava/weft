@@ -381,6 +381,21 @@ method!(w_serve, |o, args, nargs| {
         PyRef::own(PyDict_New())?,
     )?;
     py::dict_set(ws_proto.ptr(), i.extensions, ext)?;
+    // A request adds enough keys to resize the six-entry dictionary. Reserve
+    // their slots once in the prototypes instead. fill_request replaces all
+    // placeholders before the scope is handed to Python.
+    for template in [&proto, &ws_proto] {
+        py::dict_set(template.ptr(), i.http_version, PyRef::borrow(i.v1_1))?;
+        py::dict_set(template.ptr(), i.path, py::none())?;
+        py::dict_set(template.ptr(), i.raw_path, py::none())?;
+        py::dict_set(
+            template.ptr(),
+            i.query_string,
+            PyRef::borrow(interned::empty_bytes()),
+        )?;
+        py::dict_set(template.ptr(), i.headers, py::none())?;
+        py::dict_set(template.ptr(), i.client, py::none())?;
+    }
     let ping = match opt(opts, c"ws_ping_interval")? {
         Some(v) => py::f64_arg(v)?,
         None => 20.0,

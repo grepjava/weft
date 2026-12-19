@@ -52,6 +52,40 @@ def test_scope(basic):
     assert s['state'] == {'started': True}
 
 
+def test_request_scope_isolation():
+    from tests.conftest import serve_thread
+
+    seen = []
+
+    async def app(scope, receive, send):
+        headers = scope['headers']
+        seen.append((scope['http_version'], scope['query_string'], headers.copy()))
+        headers.clear()
+        scope['http_version'] = 'changed'
+        scope['query_string'] = b'changed'
+        await send({'type': 'http.response.start', 'status': 204})
+        await send({'type': 'http.response.body'})
+
+    expected = []
+    with serve_thread(app, lifespan='off') as url:
+        for version, query, value in [('1.0', b'?p=a', b'one'), ('1.1', b'', b'two'), ('1.1', b'', b'one')]:
+            headers = [
+                (b'Host', b'example.org'),
+                (b'Accept', value),
+                (b'Accept', b'application/json'),
+                (b'User-Agent', value * 100),
+                (b'Cookie', b'id=' + value),
+                (b'Authorization', b'Bearer ' + value),
+                (b'X-' + b'A' * 128, value),
+                (b'Connection', b'close'),
+            ]
+            request = b'GET /' + query + b' HTTP/' + version.encode() + b'\r\n'
+            request += b''.join(name + b': ' + val + b'\r\n' for name, val in headers)
+            assert b' 204 ' in raw(url, request + b'Proxy: hidden\r\nX_Test: hidden\r\n\r\n')
+            expected.append((version, query[1:], [(name.lower(), val) for name, val in headers]))
+    assert seen == expected
+
+
 def test_path_decoding(basic):
     out = raw(basic, b'GET /sc%6Fpe/../%E2%9C%93?q HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n')
     assert out.startswith(b'HTTP/1.1 404')
@@ -147,6 +181,63 @@ def test_app_headers(basic):
     assert r.headers['x-one'] == '1'
     assert r.headers['x-two'] == '2'
     assert r.headers.get_list('server') == ['custom']
+
+
+def test_response_header_iterables():
+    from tests.conftest import serve_thread
+
+    pairs = [(b'set-cookie', b'a=1'), [bytearray(b'set-cookie'), memoryview(b'b=2')]]
+
+    class Headers(list):
+        def __iter__(self):
+            return iter(pairs)
+
+    async def app(scope, receive, send):
+        headers = {'/list': pairs, '/tuple': tuple(pairs), '/iter': iter(pairs), '/subclass': Headers()}
+        await send({'type': 'http.response.start', 'status': 200, 'headers': headers[scope['path']]})
+        await send({'type': 'http.response.body'})
+
+    with serve_thread(app, lifespan='off') as url, httpx.Client(base_url=url) as client:
+        for path in ('/list', '/tuple', '/iter', '/subclass'):
+            assert client.get(path).headers.get_list('set-cookie') == ['a=1', 'b=2']
+
+
+def test_response_header_list_mutation():
+    from tests.conftest import serve_thread
+
+    async def app(scope, receive, send):
+        class Pair:
+            def __len__(self):
+                return 2
+
+            def __getitem__(self, index):
+                if index == 0:
+                    headers[:] = [(b'x-skipped', b'0'), (b'x-added', b'2')]
+                return (b'x-first', b'1')[index]
+
+        headers = [Pair()]
+        await send({'type': 'http.response.start', 'status': 200, 'headers': headers})
+        await send({'type': 'http.response.body'})
+
+    with serve_thread(app, lifespan='off') as url:
+        result = httpx.get(url).headers
+    assert result['x-first'] == '1'
+    assert result['x-added'] == '2'
+    assert 'x-skipped' not in result
+
+
+@pytest.mark.parametrize('pair', [(b'bad name', b'x'), (b'x', b'a\r\nb'), (b'content-length', b'invalid')])
+def test_response_header_validation(pair):
+    from tests.conftest import serve_thread
+
+    async def app(scope, receive, send):
+        with pytest.raises(ValueError):
+            await send({'type': 'http.response.start', 'status': 200, 'headers': [pair]})
+        await send({'type': 'http.response.start', 'status': 204})
+        await send({'type': 'http.response.body'})
+
+    with serve_thread(app, lifespan='off') as url:
+        assert httpx.get(url).status_code == 204
 
 
 def test_app_error(basic):

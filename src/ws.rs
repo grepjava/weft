@@ -690,7 +690,6 @@ pub unsafe fn start(
     unsafe {
         let scope = PyRef::own(PyDict_Copy(ctx.ws_scope_proto.ptr()))?;
         let d = scope.ptr();
-        py::dict_set(d, i.http_version, PyRef::borrow(i.v1_1))?;
         asgi::fill_request(sh, ctx, conn, d, req, meta)?;
         if let Some(secure) = meta.secure {
             py::dict_set(

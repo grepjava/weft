@@ -147,12 +147,21 @@ def test_two_workers_share_one_scrape():
         '127.0.0.1',
     ) as (url, _proc):
         wait_scrape(metrics_port)
-        pids = {httpx.get(url + '/pid').text for _ in range(20)}
+        # The supervisor starts workers in sequence. The first can serve a
+        # scrape and all 20 requests before the second starts accepting.
+        pids = set()
+        requests = 0
+        deadline = time.monotonic() + 5
+        while requests < 20 or (len(pids) < 2 and time.monotonic() < deadline):
+            pids.add(int(httpx.get(url + '/pid').text))
+            requests += 1
+            if requests >= 20 and len(pids) < 2:
+                time.sleep(0.02)
         assert len(pids) >= 2
         _, _, body = scrape(metrics_port)
         v = values(body)
         assert v.get('weft_workers') == 2
-        assert v.get('weft_requests_total{status="2xx"}', 0) >= 20
+        assert v.get('weft_requests_total{status="2xx"}', 0) >= requests
         port = int(urlparse(url).port)
         assert httpx.get(f'http://127.0.0.1:{port}/metrics').status_code == 404
 

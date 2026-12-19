@@ -96,6 +96,21 @@ def _routes(routes, *, report=False, reason=None):
             yield route, 'custom route class'
 
 
+def _original_handler(route):
+    """Return the FastAPI handler, a skip reason, or None for either accelerated wrapper."""
+    if _from_factory(route.app, _request_response):
+        return None
+    # Only replace FastAPI's own request_response(get_request_handler(...)).
+    if not _from_factory(route.app, routing.request_response):
+        return 'body limit' if getattr(route, 'max_body_size', None) is not None else 'wrapped route handler'
+    original = inspect.getclosurevars(route.app).nonlocals.get('f')
+    if _from_factory(original, _handler):
+        return None
+    if not _from_factory(original, routing.get_request_handler):
+        return 'custom request handler'
+    return original
+
+
 def _candidate(route, app):
     """Return handler inputs, a reason for skipping, or None if already installed."""
     if route.is_json_stream or route.is_sse_stream:
@@ -111,16 +126,9 @@ def _candidate(route, app):
     if response_class is not JSONResponse and response_class is not PlainTextResponse:
         return 'unsupported response class'
 
-    if _from_factory(route.app, _request_response):
-        return None
-    # Only replace FastAPI's own request_response(get_request_handler(...)).
-    if not _from_factory(route.app, routing.request_response):
-        return 'body limit' if getattr(route, 'max_body_size', None) is not None else 'wrapped route handler'
-    original = inspect.getclosurevars(route.app).nonlocals.get('f')
-    if _from_factory(original, _handler):
-        return None
-    if not _from_factory(original, routing.get_request_handler):
-        return 'custom request handler'
+    original = _original_handler(route)
+    if original is None or isinstance(original, str):
+        return original
     settings = inspect.getclosurevars(original).nonlocals
     if any(key not in settings or settings[key] is not getattr(route, key) for key in _HANDLER_SETTINGS):
         return 'handler settings differ from route metadata'
@@ -145,7 +153,7 @@ def specialize(app):
 
 
 def indexed_dispatch(router):
-    """Bind the shortcut only for routes using our simple request lifecycle."""
+    """Reuse the match for accelerated routes with either request lifecycle."""
     base_matches = Route.matches
     api_matches = routing.APIRoute.matches
     if (
@@ -179,7 +187,7 @@ def indexed_dispatch(router):
         return True
 
     def bind(route):
-        if type(route) is routing.APIRoute and _from_factory(route.app, _request_response):
+        if type(route) is routing.APIRoute and _original_handler(route) is None:
             return prepare
         return None
 
